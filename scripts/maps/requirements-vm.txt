@@ -1,0 +1,4 @@
+# Ubuntu 24.04 / CPython 3.12 / x86_64 wheels; bootstrap uses --require-hashes.
+pmtiles==3.8.1 --hash=sha256:718561bb21f8c7dd5464fdcc3b9ad0e7b1c917be60ddfdf9a5ab56b8c67f7bde
+shapely==2.1.2 --hash=sha256:1e7d4d7ad262a48bb44277ca12c7c78cb1b0f56b32c10734ec9a1d30c0b0c54b
+numpy==2.2.6 --hash=sha256:fd83c01228a688733f1ded5201c678f0c53ecc1006ffbc404db9f7a899ac6249

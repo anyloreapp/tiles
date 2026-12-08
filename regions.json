@@ -1,0 +1,12 @@
+{
+  "default_layers": ["building", "poi"],
+  "regions": [
+    {
+      "name": "siberia",
+      "bounds": [69.86399, 36.83112, 147.7133, 81.88747],
+      "zoom": 14,
+      "revision": "osm-2026-09-28-objects-v1",
+      "layers": ["aerodrome_label", "aeroway", "boundary", "building", "housenumber", "landcover", "landuse", "mountain_peak", "park", "place", "poi", "transportation", "transportation_name", "water", "water_name", "waterway"]
+    }
+  ]
+}

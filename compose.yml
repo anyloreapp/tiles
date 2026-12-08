@@ -1,0 +1,37 @@
+name: anylore-tiles
+
+services:
+  tiles:
+    image: ${TILES_IMAGE:-anylore-tiles:local}
+    pull_policy: build
+    build: .
+    ports:
+      - "${TILE_BIND_ADDRESS:-127.0.0.1}:${TILE_HOST_PORT:-8084}:8000"
+    environment:
+      HTTP_ADDRESS: :8000
+      TILE_BUCKET_URL: ${TILE_BUCKET_URL:?Set TILE_BUCKET_URL in .env}
+      TILE_PREFIX: ${TILE_PREFIX:-}
+      TILE_PUBLIC_URL: ${TILE_PUBLIC_URL:-http://127.0.0.1:8084/tiles}
+      TILE_ARCHIVES: ${TILE_ARCHIVES-siberia}
+      TILE_ALIASES: ${TILE_ALIASES:-}
+      TILE_ACTIVE_RELEASE_KEY: ${TILE_ACTIVE_RELEASE_KEY:-}
+      TILE_RELEASE_POLL_INTERVAL: ${TILE_RELEASE_POLL_INTERVAL:-30s}
+      TILE_RELEASE_LOAD_TIMEOUT: ${TILE_RELEASE_LOAD_TIMEOUT:-2m}
+      TILE_CACHE_SIZE_MB: ${TILE_CACHE_SIZE_MB:-64}
+      TILE_MAX_CONCURRENCY: ${TILE_MAX_CONCURRENCY:-16}
+      TILE_REQUEST_TIMEOUT: ${TILE_REQUEST_TIMEOUT:-10s}
+      TILE_CORS_ALLOWED_ORIGINS: ${TILE_CORS_ALLOWED_ORIGINS:-}
+      TILE_MAP_NAME: ${TILE_MAP_NAME:-Anylore}
+      TILE_REGIONS_FILE: /regions.json
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    init: true
+    read_only: true
+    volumes:
+      - "${TILE_DATA_DIRECTORY:-./data}:/data:ro"
+      - ./regions.json:/regions.json:ro
+    restart: unless-stopped
+    # Allow the application's 10-second graceful shutdown to finish before SIGKILL.
+    stop_grace_period: 15s

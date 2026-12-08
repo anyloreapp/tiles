@@ -1,0 +1,66 @@
+diff --git a/src/main/java/org/openmaptiles/OpenMapTilesProfile.java b/src/main/java/org/openmaptiles/OpenMapTilesProfile.java
+--- a/src/main/java/org/openmaptiles/OpenMapTilesProfile.java
++++ b/src/main/java/org/openmaptiles/OpenMapTilesProfile.java
+@@ -13,6 +13,7 @@ import com.onthegomap.planetiler.expression.MultiExpression;
+ import com.onthegomap.planetiler.reader.SimpleFeature;
+ import com.onthegomap.planetiler.reader.SourceFeature;
+ import com.onthegomap.planetiler.reader.osm.OsmElement;
++import com.onthegomap.planetiler.reader.osm.OsmSourceFeature;
+ import com.onthegomap.planetiler.stats.Stats;
+ import com.onthegomap.planetiler.util.Translations;
+ import java.util.ArrayList;
+@@ -142,6 +143,41 @@ public class OpenMapTilesProfile extends ForwardingProfile {
+     }
+   }
+ 
++  @Override
++  public void processFeature(SourceFeature sourceFeature, FeatureCollector features) {
++    super.processFeature(sourceFeature, features);
++    for (var feature : features) {
++      enrichOsmFeature(sourceFeature, feature);
++    }
++  }
++
++  /** Keep OSM identity and semantic tags in existing map layers, without a second object geometry layer. */
++  public static void enrichOsmFeature(SourceFeature source, FeatureCollector.Feature output) {
++    if (!(source instanceof OsmSourceFeature<?> osm)) {
++      return;
++    }
++    var element = osm.originalElement();
++    String kind = switch (element.type()) {
++      case NODE -> "node";
++      case WAY -> "way";
++      case RELATION -> "relation";
++      default -> null;
++    };
++    if (kind == null) {
++      return;
++    }
++    output.setAttrWithMinzoom("source_key", "osm:" + kind + ":" + element.id(), 14);
++    if ("building".equals(output.getLayer())) {
++      for (var tag : List.of("building", "building:part", "name")) {
++        output.setAttrWithMinzoom(tag, source.getTag(tag), 14);
++      }
++    } else if ("poi".equals(output.getLayer())) {
++      for (var tag : List.of("shop", "amenity", "tourism", "office", "craft", "leisure", "healthcare", "historic", "sport")) {
++        output.setAttrWithMinzoom(tag, source.getTag(tag), 14);
++      }
++    }
++  }
++
+   @Override
+   public Map<String, List<String>> dependsOnLayer() {
+     return Map.of("transportation_name", List.of("transportation"));
+diff --git a/src/main/java/org/openmaptiles/layers/Poi.java b/src/main/java/org/openmaptiles/layers/Poi.java
+--- a/src/main/java/org/openmaptiles/layers/Poi.java
++++ b/src/main/java/org/openmaptiles/layers/Poi.java
+@@ -322,6 +322,9 @@ public class Poi implements
+       .setPointLabelGridPixelSize(14, 64)
+       .setSortKey(rankOrder)
+       .setMinZoom(minzoom);
++    // Aggregated stops are emitted later with a synthetic FeatureCollector, so they
++    // do not pass through OpenMapTilesProfile.processFeature again.
++    OpenMapTilesProfile.enrichOsmFeature(element.source(), output);
+   }
+ 
+   @Override

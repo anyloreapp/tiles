@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+      - name: Vet and test with race detector
+        run: |
+          go vet ./...
+          go test -race -cover ./...
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -trimpath -o /tmp/tiles .
+
+  python-map-scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python test dependencies and PMTiles CLI
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/maps/requirements-vm.txt
+          python3 -m pip install botocore
+          curl --fail --location --retry 5 --output /tmp/pmtiles.tar.gz \
+            https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz
+          printf '%s  %s\n' \
+            3ed7dbf4ec2e6dfe5e25b6f70d1ffc932729f93c86db353bf514dd71010a312f \
+            /tmp/pmtiles.tar.gz | sha256sum --check --status
+          tar -xzf /tmp/pmtiles.tar.gz -C /tmp pmtiles
+          sudo install -m 0755 /tmp/pmtiles /usr/local/bin/pmtiles
+      - name: Run map pipeline unit tests
+        run: python3 -m unittest discover -s scripts/maps -p 'test_*.py' -v
+
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t anyloreapp/tiles:ci .
