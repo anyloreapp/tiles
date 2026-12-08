@@ -10,7 +10,6 @@ import uuid
 import zipfile
 
 from map_build_common import digest_file, download, read_json, require_space, run, write_json
-from map_engine_compatibility import accepts_engine
 from map_grid import LAYOUT, coverage_packages
 from map_release import CATALOG_SCHEMA, validate_catalog
 
@@ -36,8 +35,8 @@ def engine_fingerprint():
 def load_plan(workspace):
     plan = read_json(workspace / "plan.json")
     if plan.get("schema") != CATALOG_SCHEMA:
-        raise ValueError("Use a new workspace; monolithic Russia workspaces are incompatible with packages")
-    if not accepts_engine(plan["engine"], engine_fingerprint()):
+        raise ValueError("Unsupported plan schema; use a new workspace")
+    if plan["engine"] != engine_fingerprint():
         raise ValueError("Builder/profile changed; use a new full-release workspace")
     if plan["base_sha256"] and digest_file(workspace / "base.json") != plan["base_sha256"]:
         raise ValueError("Base catalog changed after prepare")
@@ -65,7 +64,7 @@ def prepare(workspace, options):
     base = read_json(options.base) if options.base else None
     if base:
         validate_catalog(base)
-        if not accepts_engine(base["engine"], engine_fingerprint()):
+        if base["engine"] != engine_fingerprint():
             raise ValueError("Base was built with another builder/profile; a partial update must use the original bundle")
     if (workspace / "plan.json").exists():
         plan = load_plan(workspace)

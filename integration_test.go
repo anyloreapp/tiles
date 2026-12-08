@@ -29,8 +29,8 @@ func TestLocalPMTilesIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.Start()
-	handler := newHandler(server, []string{"siberia"}, map[string]string{"legacy": "siberia"}, catalog)
-	for _, path := range []string{"/tiles/siberia", "/tiles/legacy", "/tiles/siberia/14/12419/5100.mvt", nearbyTestURL, nearbyTestURL + "&layers=building"} {
+	handler := newHandler(server, []string{"siberia"}, map[string]string{"alias": "siberia"}, catalog)
+	for _, path := range []string{"/tiles/siberia", "/tiles/alias", "/tiles/siberia/14/12419/5100.mvt", nearbyTestURL, nearbyTestURL + "&layers=building"} {
 		t.Run(path, func(t *testing.T) {
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))

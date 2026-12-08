@@ -13,7 +13,7 @@ def catalog_key(release):
 
 def validate_catalog(catalog):
     if catalog.get("schema") != CATALOG_SCHEMA or catalog.get("layout") != LAYOUT:
-        raise ValueError("Unsupported catalog schema/layout; a monolithic Russia manifest cannot be used as a base")
+        raise ValueError("Unsupported catalog schema/layout")
     if catalog.get("status") != "validated-candidate":
         raise ValueError("Base catalog is not validated")
     coverage = catalog["coverage"]

@@ -266,9 +266,8 @@ func TestPackageServiceRealArchivesAndPartialUpdate(t *testing.T) {
 	if alias.Code != 200 || !strings.Contains(alias.Body.String(), "/world/release-a/{z}") || alias.Header().Get("Cache-Control") != "no-cache" {
 		t.Fatalf("alias metadata: %s", alias.Body.String())
 	}
-	redirect := requestPackage(t, handler, "GET", "/tiles/siberia/14/8191/8146")
-	if redirect.Code != 307 || !strings.Contains(redirect.Header().Get("Location"), "/world/release-a/") || redirect.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("invalid alias redirect")
+	if unversioned := requestPackage(t, handler, "GET", "/tiles/siberia/14/8191/8146"); unversioned.Code != 404 {
+		t.Fatalf("unversioned package tile should return 404, got %d", unversioned.Code)
 	}
 	query := "/objects/nearby?latitude=1&longitude=0&radius=200"
 	if response := requestPackage(t, handler, "GET", query); response.Code != 400 {

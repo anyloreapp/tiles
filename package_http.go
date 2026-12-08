@@ -94,20 +94,6 @@ func (service *packageService) ServeHTTP(writer http.ResponseWriter, request *ht
 		}
 		return
 	}
-	if len(parts) == 3 && validCoordinates(parts[0], parts[1], strings.TrimSuffix(parts[2], ".mvt")) {
-		zoom, _ := strconv.Atoi(parts[0])
-		if zoom > 14 {
-			http.NotFound(writer, request)
-			return
-		}
-		// Transitional XYZ aliases cannot pin a whole viewport. Only TileJSON's
-		// versioned URLs provide that guarantee; never cache these redirects.
-		release := service.resolve(writer, request, "")
-		if release != nil {
-			http.Redirect(writer, request, service.publicURL+"/world/"+release.catalog.Release+"/"+strings.Join(parts, "/"), http.StatusTemporaryRedirect)
-		}
-		return
-	}
 	if len(parts) != 4 || !releaseNamePattern.MatchString(parts[0]) || !validCoordinates(parts[1], parts[2], strings.TrimSuffix(parts[3], ".mvt")) {
 		http.NotFound(writer, request)
 		return

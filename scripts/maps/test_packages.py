@@ -14,7 +14,6 @@ from pmtiles.writer import Writer
 
 import build_russia
 import map_build_common as common
-import map_engine_compatibility
 import map_grid
 import map_release
 import map_sources
@@ -54,29 +53,17 @@ def catalog(coverage):
             "coverage": coverage, "packages": {package: receipt(package, coverage) for package in ["overview", *coverage]}}
 
 
-class EngineUpgradeChecks(unittest.TestCase):
-    def test_pilot_plan_accepts_only_the_audited_publisher_upgrade(self):
-        previous = map_engine_compatibility.PILOT_ENGINE
-        upgrade = map_engine_compatibility.FLAT_CATALOG_ENGINE
+class EngineFingerprintChecks(unittest.TestCase):
+    def test_load_plan_requires_exact_engine_fingerprint(self):
+        installed = map_sources.engine_fingerprint()
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
-            plan = {"schema": map_release.CATALOG_SCHEMA, "engine": previous, "base_sha256": None}
+            plan = {"schema": map_release.CATALOG_SCHEMA, "engine": installed, "base_sha256": None}
             common.write_json(workspace / "plan.json", plan)
-            with patch.object(map_sources, "engine_fingerprint", return_value=upgrade):
-                self.assertEqual(map_sources.load_plan(workspace), plan)
+            self.assertEqual(map_sources.load_plan(workspace), plan)
             with patch.object(map_sources, "engine_fingerprint", return_value="f" * 64):
                 with self.assertRaisesRegex(ValueError, "Builder/profile changed"):
                     map_sources.load_plan(workspace)
-            self.assertFalse(map_engine_compatibility.accepts_engine(upgrade, previous))
-
-    def test_continuous_builder_requires_new_release(self):
-        installed = map_sources.engine_fingerprint()
-        self.assertTrue(map_engine_compatibility.accepts_engine(installed, installed))
-        for old in (map_engine_compatibility.PILOT_ENGINE, map_engine_compatibility.FLAT_CATALOG_ENGINE,
-                    map_engine_compatibility.PAIRED_RENDER_ENGINE, map_engine_compatibility.TRACKED_BUILD_ENGINE,
-                    map_engine_compatibility.EMPTY_MVT_ENGINE):
-            self.assertFalse(map_engine_compatibility.accepts_engine(old, installed))
-            self.assertFalse(map_engine_compatibility.accepts_engine(installed, old))
 
 
 class GridChecks(unittest.TestCase):

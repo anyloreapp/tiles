@@ -1,7 +1,7 @@
 """Check, activate, or retire a published package release.
 
 Run from a publisher with access to the serving mirror when a file bucket is used.
-Finalize verifies the editor before retiring the release replaced at activation.
+Finalize verifies serving before retiring the release replaced at activation.
 """
 
 import argparse
@@ -99,12 +99,8 @@ def activate(options):
         mirror = getattr(options, "mirror", None)
         if mirror:
             stage_mirror(options, catalog, contents)
-        if previous != identifier:
-            if previous is not None and not RELEASE_ID.fullmatch(previous):
-                raise ValueError("Invalid previous active release")
-            write_json(options.catalog.with_name(f"activation-{identifier}.json"),
-                       {"pointer": pointer, "previous": previous, "bucket": options.bucket,
-                        "endpoint": options.endpoint, "active_key": options.active_key})
+        if previous != identifier and previous is not None and not RELEASE_ID.fullmatch(previous):
+            raise ValueError("Invalid previous active release")
         path.write_text(json.dumps(pointer, indent=2) + "\n", encoding="utf-8")
         if previous != identifier:
             condition = ["--if-match", previous_etag] if previous_etag else ["--if-none-match", "*"]
@@ -250,15 +246,9 @@ def finalize(options):
         raise ValueError("The accepted catalog must match the active pointer")
     head = aws_json(options, "head-object", "--key", options.active_key)
     metadata = {name.lower(): value for name, value in head.get("Metadata", {}).items()}
-    if metadata.get("activation-version") == "1":
-        previous = metadata.get("previous-release")
-    else:
-        # Pointers published before activation metadata used local receipts.
-        activation = read_json(options.catalog.with_name(f"activation-{catalog['release']}.json"))
-        if (activation["pointer"] != expected or activation["bucket"] != options.bucket
-                or activation["endpoint"] != options.endpoint or activation["active_key"] != options.active_key):
-            raise ValueError("Activation receipt belongs to another pointer")
-        previous = activation["previous"]
+    if metadata.get("activation-version") != "1":
+        raise ValueError("Active pointer is missing activation metadata")
+    previous = metadata.get("previous-release")
     if options.mirror and read_json(options.mirror / options.active_key) != expected:
         raise ValueError("Serving mirror points at a different release")
     serving = verify_serving(options, catalog)
@@ -333,7 +323,7 @@ def main():
                         help="File bucket mounted by the running tiles service")
     parser.add_argument("--reserve-gib", type=int, default=5)
     parser.add_argument("--tilejson-url", default="https://tiles.anylore.app/tiles/world")
-    parser.add_argument("--studio-url", "--editor-url", dest="studio_url", default="",
+    parser.add_argument("--studio-url", dest="studio_url", default="",
                         help="Optional studio map proxy URL (if omitted, probes verify directly via TileJSON)")
     parser.add_argument("--probe", action="append", nargs=2, type=float, metavar=("LON", "LAT"))
     parser.add_argument("--serving-timeout", type=int, default=360)

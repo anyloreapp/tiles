@@ -1,4 +1,4 @@
-"""Stage a verified file-bucket mirror and check the public editor tile path."""
+"""Stage a verified file-bucket mirror and check the public tile serving path."""
 
 import concurrent.futures
 import gzip
@@ -179,7 +179,7 @@ def verify_serving(options, catalog):
         except (ValueError, subprocess.CalledProcessError):
             pass
         if time.monotonic() >= deadline:
-            target = "Public TileJSON and editor" if studio else "Public TileJSON"
+            target = "Public TileJSON and studio" if studio else "Public TileJSON"
             raise ValueError(f"{target} did not adopt {release}")
         time.sleep(3)
 
@@ -197,7 +197,7 @@ def verify_serving(options, catalog):
                 expected = uncompress(payload)
                 if len(expected) > 4:
                     if expected != tile(point):
-                        raise ValueError(f"Editor tile differs from {archive['key']} at {point}")
+                        raise ValueError(f"Served tile differs from {archive['key']} at {point}")
                     return
             raise ValueError(f"No nonempty tile in {archive['key']}")
 
@@ -216,12 +216,12 @@ def verify_serving(options, catalog):
             raise ValueError(f"Probe outside populated coverage: {longitude},{latitude}")
         actual = tile((zoom, x, y))
         if len(actual) <= 4:
-            raise ValueError(f"Empty editor tile at {longitude},{latitude}")
+            raise ValueError(f"Empty served tile at {longitude},{latitude}")
         expected = expected_tile(options, package["archive"], (zoom, x, y))
         if not expected or uncompress(expected) != actual:
-            raise ValueError(f"Editor tile differs at {longitude},{latitude}")
+            raise ValueError(f"Served tile differs at {longitude},{latitude}")
         verified.append({"longitude": longitude, "latitude": latitude, "tile": [zoom, x, y],
                          "bytes": len(actual), "sha256": hashlib.sha256(actual).hexdigest()})
-        print(f"Editor z{zoom} {longitude},{latitude}: {len(actual)} bytes", flush=True)
-    return {"tilejson": options.tilejson_url, "studio": studio or None, "editor": studio or None,
+        print(f"Verified z{zoom} {longitude},{latitude}: {len(actual)} bytes", flush=True)
+    return {"tilejson": options.tilejson_url, "studio": studio or None,
             "archives_sampled": archives_checked, "probes": verified}

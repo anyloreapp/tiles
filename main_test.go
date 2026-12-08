@@ -31,7 +31,6 @@ func TestRoutes(t *testing.T) {
 		{name: "alias tile", path: "/tiles/regional/14/12419/5100", wantStatus: 204, wantPath: "/siberia/14/12419/5100.mvt"},
 		{name: "tilejson tile URL", path: "/tiles/siberia/14/12419/5100.mvt", wantStatus: 204, wantPath: "/siberia/14/12419/5100.mvt"},
 		{name: "unknown archive", path: "/tiles/secret", wantStatus: 404},
-		{name: "removed dated alias", path: "/tiles/siberia-260928", wantStatus: 404},
 		{name: "invalid coordinate", path: "/tiles/siberia/14/../5100", wantStatus: 404},
 		{name: "invalid zoom", path: "/tiles/siberia/300/0/0", wantStatus: 404},
 		{name: "out of range", path: "/tiles/siberia/1/2/0", wantStatus: 404},

@@ -65,7 +65,6 @@ class ActivationChecks(unittest.TestCase):
         self.options.action = "activate"
         self.run_activation()
         self.run_activation()
-        self.path.with_name("activation-old.json").unlink()
         with patch.object(activate_release, "aws_command", side_effect=self.aws), \
              patch.object(activate_release, "verify_serving", return_value={"probes": []}), \
              patch.object(activate_release, "prune") as prune:
