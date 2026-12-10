@@ -6,12 +6,12 @@ services:
     pull_policy: build
     build: .
     ports:
-      - "${TILE_BIND_ADDRESS:-127.0.0.1}:${TILE_HOST_PORT:-8084}:8000"
+      - "${TILE_BIND_ADDRESS:-0.0.0.0}:${TILE_HOST_PORT:-8080}:8000"
     environment:
       HTTP_ADDRESS: :8000
       TILE_BUCKET_URL: ${TILE_BUCKET_URL:?Set TILE_BUCKET_URL in .env}
       TILE_PREFIX: ${TILE_PREFIX:-}
-      TILE_PUBLIC_URL: ${TILE_PUBLIC_URL:-http://127.0.0.1:8084/tiles}
+      TILE_PUBLIC_URL: ${TILE_PUBLIC_URL:-https://tiles.echoquest.io/tiles}
       TILE_ARCHIVES: ${TILE_ARCHIVES-siberia}
       TILE_ALIASES: ${TILE_ALIASES:-}
       TILE_ACTIVE_RELEASE_KEY: ${TILE_ACTIVE_RELEASE_KEY:-}

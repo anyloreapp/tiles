@@ -1,13 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,14 +15,16 @@ import (
 	"github.com/paulmach/orb"
 	"github.com/paulmach/orb/geojson"
 	"github.com/paulmach/orb/maptile"
-	"github.com/paulmach/orb/planar"
 )
 
-const maxSearchRadiusMeters = 250
-const maxSearchTiles = 32
-const maxSearchResults = 200
-
-var osmSourceKeyPattern = regexp.MustCompile(`^osm:(node|way|relation):[0-9]+$`)
+const (
+	maxSearchRadiusMeters   = 250
+	maxSearchTiles          = 32
+	defaultSearchResults    = 100
+	maxSearchResults        = 200
+	maxSearchLatitude       = 85.0511
+	metersPerLatitudeDegree = 111195.0
+)
 
 type nearbyObject struct {
 	SourceKey      string           `json:"source_key"`
@@ -39,12 +41,6 @@ type nearbyResponse struct {
 	Truncated bool           `json:"truncated"`
 }
 
-func serveNearby(writer http.ResponseWriter, request *http.Request, tileServer tileHandler, catalog regionCatalog) {
-	serveNearbyWithPlanner(writer, request, tileServer, catalog, func(latitude, longitude, radius float64, layers map[string]bool) ([]regionTiles, error) {
-		return planRegionTiles(catalog, latitude, longitude, radius, layers)
-	})
-}
-
 type regionTiles struct {
 	entry region
 	tiles []maptile.Tile
@@ -52,11 +48,34 @@ type regionTiles struct {
 
 type nearbyPlanner func(float64, float64, float64, map[string]bool) ([]regionTiles, error)
 
+type directTileReader interface {
+	readRawTile(context.Context, string, maptile.Tile) ([]byte, bool, error)
+}
+
+type tileHandlerAdapter struct {
+	server tileHandler
+}
+
+func (adapter tileHandlerAdapter) readRawTile(requestContext context.Context, name string, tile maptile.Tile) ([]byte, bool, error) {
+	return readTileWithContext(requestContext, adapter.server, name, tile)
+}
+
+type objectLookupKey struct {
+	layer     string
+	sourceKey string
+}
+
+func serveNearby(writer http.ResponseWriter, request *http.Request, tileServer tileHandler, catalog regionCatalog) {
+	serveNearbyWithPlanner(writer, request, tileServer, catalog, func(latitude, longitude, radius float64, layers map[string]bool) ([]regionTiles, error) {
+		return planRegionTiles(catalog, latitude, longitude, radius, layers)
+	})
+}
+
 func planRegionTiles(catalog regionCatalog, latitude, longitude, radius float64, layers map[string]bool) ([]regionTiles, error) {
 	var plan []regionTiles
 	readTiles := 0
 	for _, entry := range catalog.Regions {
-		if !regionSupportsAnyLayer(entry, layers) {
+		if !layersSupportAny(entry.Layers, layers) {
 			continue
 		}
 		tiles := nearbyTiles(entry, latitude, longitude, radius, maxSearchTiles-readTiles)
@@ -64,28 +83,43 @@ func planRegionTiles(catalog regionCatalog, latitude, longitude, radius float64,
 			return nil, errors.New("search covers too many tiles; reduce radius")
 		}
 		readTiles += len(tiles)
-		plan = append(plan, regionTiles{entry: entry, tiles: tiles})
+		if len(tiles) > 0 {
+			plan = append(plan, regionTiles{entry: entry, tiles: tiles})
+		}
 	}
 	return plan, nil
 }
 
 func serveNearbyWithPlanner(writer http.ResponseWriter, request *http.Request, tileServer tileHandler, catalog regionCatalog, planner nearbyPlanner) {
+	query, parseError := url.ParseQuery(request.URL.RawQuery)
+	if parseError != nil {
+		if len(catalog.Regions) == 0 {
+			http.Error(writer, "region catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(writer, "invalid query encoding", http.StatusBadRequest)
+		return
+	}
+	serveNearbyWithParsedQuery(writer, request, query, tileHandlerAdapter{server: tileServer}, catalog, planner)
+}
+
+func serveNearbyWithParsedQuery(writer http.ResponseWriter, request *http.Request, query url.Values, tileServer directTileReader, catalog regionCatalog, planner nearbyPlanner) {
 	if len(catalog.Regions) == 0 {
 		http.Error(writer, "region catalog is not configured", http.StatusServiceUnavailable)
 		return
 	}
-	latitude, longitude, radius, layers, limit, err := parseNearbyQuery(request, catalog)
-	if err != nil {
-		http.Error(writer, err.Error(), http.StatusBadRequest)
+	latitude, longitude, radius, layers, limit, queryError := parseNearbyQueryValues(query, catalog)
+	if queryError != nil {
+		http.Error(writer, queryError.Error(), http.StatusBadRequest)
 		return
 	}
 	selectedLayers := make(map[string]bool, len(layers))
 	for _, layer := range layers {
 		selectedLayers[layer] = true
 	}
-	plan, err := planner(latitude, longitude, radius, selectedLayers)
-	if err != nil {
-		http.Error(writer, err.Error(), http.StatusUnprocessableEntity)
+	plan, planError := planner(latitude, longitude, radius, selectedLayers)
+	if planError != nil {
+		http.Error(writer, planError.Error(), http.StatusUnprocessableEntity)
 		return
 	}
 	if request.Method == http.MethodHead {
@@ -93,19 +127,29 @@ func serveNearbyWithPlanner(writer http.ResponseWriter, request *http.Request, t
 		return
 	}
 
-	selectedObjects := make(map[string]nearbyObject)
+	projection := newLocalProjection(orb.Point{longitude, latitude})
+	selectedObjects := make(map[objectLookupKey]nearbyObject)
 	budget := &nearbyBudget{}
 	for _, planned := range plan {
 		entry := planned.entry
-		// Assemble a region's fragments before choosing between snapshot revisions.
-		regionObjects := make(map[string]nearbyObject)
+		activeLayers := intersectLayers(entry.Layers, selectedLayers)
+		if len(activeLayers) == 0 {
+			continue
+		}
+		// Сначала собираем все фрагменты объекта внутри одного региона,
+		// чтобы не смешивать геометрию разных редакций при сравнении снимков.
+		regionObjects := make(map[objectLookupKey]nearbyObject)
 		for _, tile := range planned.tiles {
 			if request.Context().Err() != nil {
 				http.Error(writer, "tile request cancelled", http.StatusServiceUnavailable)
 				return
 			}
-			payload, missing, tileError := readTile(request, tileServer, entry.Name, tile)
+			payload, missing, tileError := tileServer.readRawTile(request.Context(), entry.Name, tile)
 			if tileError != nil {
+				if request.Context().Err() != nil || errors.Is(tileError, context.Canceled) || errors.Is(tileError, context.DeadlineExceeded) {
+					http.Error(writer, "tile request cancelled", http.StatusServiceUnavailable)
+					return
+				}
 				http.Error(writer, "tile read failed", http.StatusBadGateway)
 				return
 			}
@@ -122,7 +166,7 @@ func serveNearbyWithPlanner(writer http.ResponseWriter, request *http.Request, t
 				return
 			}
 			for _, layer := range decodedLayers {
-				if !selectedLayers[layer.Name] || !regionSupportsLayer(entry, layer.Name) {
+				if !hasMapKey(activeLayers, layer.Name) {
 					continue
 				}
 				layer.ProjectToWGS84(tile)
@@ -134,32 +178,37 @@ func serveNearbyWithPlanner(writer http.ResponseWriter, request *http.Request, t
 					if feature == nil || feature.Geometry == nil {
 						continue
 					}
-					distance := geometryDistanceMeters(feature.Geometry, orb.Point{longitude, latitude})
+					distance := projection.distanceMetersWithin(feature.Geometry, radius)
 					if math.IsNaN(distance) || math.IsInf(distance, 0) || distance > radius {
 						continue
 					}
 					identifier, validIdentifier := featureIdentifier(feature.ID)
-					explicitKey, hasExplicitKey := feature.Properties["source_key"].(string)
-					explicitIdentifier := hasExplicitKey && osmSourceKeyPattern.MatchString(explicitKey)
-					if !validIdentifier && !explicitIdentifier {
+					explicitKey, hasExplicitKey := explicitOSMSourceKey(feature.Properties)
+					if !validIdentifier && !hasExplicitKey {
 						continue
 					}
 					if !validIdentifier {
 						// Устойчивая source_key остаётся, но округлённый ID нельзя возвращать клиенту.
 						feature.ID = nil
 					}
-					key := sourceKey(entry.Name, layer.Name, identifier, feature.Properties)
-					object := nearbyObject{
-						SourceKey: key, Layer: layer.Name, Region: entry.Name,
-						Revision: entry.Revision, DistanceMeters: distance,
-						Feature: feature,
+					key := explicitKey
+					if !hasExplicitKey {
+						key = "archive:" + entry.Name + ":" + layer.Name + ":" + identifier
 					}
-					lookup := layer.Name + ":" + key
+					object := nearbyObject{
+						SourceKey:      key,
+						Layer:          layer.Name,
+						Region:         entry.Name,
+						Revision:       entry.Revision,
+						DistanceMeters: distance,
+						Feature:        feature,
+					}
+					lookup := objectLookupKey{layer: layer.Name, sourceKey: key}
 					if previous, exists := regionObjects[lookup]; exists {
 						regionObjects[lookup] = mergeObjectParts(previous, object)
 					} else {
-						if err := reserveSearch(&budget.objects, 1, maxSearchObjects); err != nil {
-							http.Error(writer, err.Error(), http.StatusUnprocessableEntity)
+						if reserveError := reserveSearch(&budget.objects, 1, maxSearchObjects); reserveError != nil {
+							http.Error(writer, reserveError.Error(), http.StatusUnprocessableEntity)
 							return
 						}
 						regionObjects[lookup] = object
@@ -175,7 +224,11 @@ func serveNearbyWithPlanner(writer http.ResponseWriter, request *http.Request, t
 			}
 		}
 	}
-	result := nearbyResponse{Release: catalog.Release, Objects: make([]nearbyObject, 0, len(selectedObjects))}
+
+	result := nearbyResponse{
+		Release: catalog.Release,
+		Objects: make([]nearbyObject, 0, len(selectedObjects)),
+	}
 	for _, object := range selectedObjects {
 		result.Objects = append(result.Objects, object)
 	}
@@ -199,8 +252,8 @@ func serveNearbyWithPlanner(writer http.ResponseWriter, request *http.Request, t
 		http.Error(writer, errSearchTooLarge.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	payload, err := json.Marshal(result)
-	if err != nil {
+	payload, marshalError := json.Marshal(result)
+	if marshalError != nil {
 		http.Error(writer, "tile contains invalid object data", http.StatusBadGateway)
 		return
 	}
@@ -209,7 +262,8 @@ func serveNearbyWithPlanner(writer http.ResponseWriter, request *http.Request, t
 		return
 	}
 	writer.Header().Set("Content-Type", "application/json")
-	_, _ = writer.Write(append(payload, '\n'))
+	_, _ = writer.Write(payload)
+	_, _ = writer.Write([]byte{'\n'})
 }
 
 func mergeObjectParts(previous, current nearbyObject) nearbyObject {
@@ -217,43 +271,61 @@ func mergeObjectParts(previous, current nearbyObject) nearbyObject {
 	if current.DistanceMeters < previous.DistanceMeters {
 		chosen = current
 	}
-	// A response's revision must describe all of its geometry and properties.
+	// Редакция в ответе обязана описывать всю его геометрию и атрибуты целиком.
 	if previous.Revision != current.Revision || orb.Equal(previous.Feature.Geometry, current.Feature.Geometry) {
 		return chosen
 	}
-	parts, collection := previous.Feature.Geometry.(orb.Collection)
-	if !collection {
+	parts, isCollection := previous.Feature.Geometry.(orb.Collection)
+	if !isCollection {
 		parts = orb.Collection{previous.Feature.Geometry}
 	}
-	additions, collection := current.Feature.Geometry.(orb.Collection)
-	if !collection {
+	additions, isAdditionCollection := current.Feature.Geometry.(orb.Collection)
+	if !isAdditionCollection {
 		additions = orb.Collection{current.Feature.Geometry}
 	}
-	parts = append(orb.Collection(nil), parts...)
+	var uniqueAdditions orb.Collection
 	for _, addition := range additions {
-		duplicate := false
-		for _, part := range parts {
-			if orb.Equal(part, addition) {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			parts = append(parts, addition)
+		if !containsGeometry(parts, addition) && !containsGeometry(uniqueAdditions, addition) {
+			uniqueAdditions = append(uniqueAdditions, addition)
 		}
 	}
+	if len(uniqueAdditions) == 0 {
+		if chosen.Feature == previous.Feature {
+			return chosen
+		}
+		merged := *chosen.Feature
+		merged.Geometry = previous.Feature.Geometry
+		chosen.Feature = &merged
+		return chosen
+	}
+	combined := make(orb.Collection, 0, len(parts)+len(uniqueAdditions))
+	combined = append(combined, parts...)
+	combined = append(combined, uniqueAdditions...)
 	merged := *chosen.Feature
-	merged.Geometry = parts
+	merged.Geometry = combined
 	chosen.Feature = &merged
 	return chosen
 }
 
+func containsGeometry(collection orb.Collection, target orb.Geometry) bool {
+	for _, candidate := range collection {
+		if orb.Equal(candidate, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseNearbyQuery(request *http.Request, catalog regionCatalog) (float64, float64, float64, []string, int, error) {
-	query, err := url.ParseQuery(request.URL.RawQuery)
-	if err != nil {
+	query, parseError := url.ParseQuery(request.URL.RawQuery)
+	if parseError != nil {
 		return 0, 0, 0, nil, 0, errors.New("invalid query encoding")
 	}
-	for _, name := range []string{"latitude", "longitude", "radius", "layers", "limit"} {
+	return parseNearbyQueryValues(query, catalog)
+}
+
+func parseNearbyQueryValues(query url.Values, catalog regionCatalog) (float64, float64, float64, []string, int, error) {
+	for _, name := range [5]string{"latitude", "longitude", "radius", "layers", "limit"} {
 		if len(query[name]) > 1 {
 			return 0, 0, 0, nil, 0, fmt.Errorf("query parameter %q must occur only once", name)
 		}
@@ -264,7 +336,7 @@ func parseNearbyQuery(request *http.Request, catalog regionCatalog) (float64, fl
 	if latitudeError != nil || longitudeError != nil || radiusError != nil ||
 		math.IsNaN(latitude) || math.IsNaN(longitude) || math.IsNaN(radius) ||
 		math.IsInf(latitude, 0) || math.IsInf(longitude, 0) || math.IsInf(radius, 0) ||
-		latitude < -85.0511 || latitude > 85.0511 || longitude < -180 || longitude > 180 ||
+		latitude < -maxSearchLatitude || latitude > maxSearchLatitude || longitude < -180 || longitude > 180 ||
 		radius < 1 || radius > maxSearchRadiusMeters {
 		return 0, 0, 0, nil, 0, errors.New("latitude, longitude and radius (1..250 meters) are required")
 	}
@@ -272,25 +344,28 @@ func parseNearbyQuery(request *http.Request, catalog regionCatalog) (float64, fl
 	if query.Has("layers") {
 		layers = strings.Split(query.Get("layers"), ",")
 	}
-	available := make(map[string]bool)
-	if catalog.Release != "" {
-		for _, layer := range catalog.DefaultLayers {
-			available[layer] = true
+	available := catalog.availableLayers
+	if available == nil {
+		available = make(map[string]struct{})
+		if catalog.Release != "" {
+			for _, layer := range catalog.DefaultLayers {
+				available[layer] = struct{}{}
+			}
+		}
+		for _, entry := range catalog.Regions {
+			for _, layer := range entry.Layers {
+				available[layer] = struct{}{}
+			}
 		}
 	}
-	for _, entry := range catalog.Regions {
-		for _, layer := range entry.Layers {
-			available[layer] = true
-		}
-	}
-	seen := make(map[string]bool)
+	seen := make(map[string]struct{}, len(layers))
 	for _, layer := range layers {
-		if !available[layer] || seen[layer] {
+		if !hasMapKey(available, layer) || hasMapKey(seen, layer) {
 			return 0, 0, 0, nil, 0, fmt.Errorf("invalid layer %q", layer)
 		}
-		seen[layer] = true
+		seen[layer] = struct{}{}
 	}
-	limit := 100
+	limit := defaultSearchResults
 	if query.Has("limit") {
 		parsed, parseError := strconv.Atoi(query.Get("limit"))
 		if parseError != nil || parsed < 1 || parsed > maxSearchResults {
@@ -301,17 +376,8 @@ func parseNearbyQuery(request *http.Request, catalog regionCatalog) (float64, fl
 	return latitude, longitude, radius, layers, limit, nil
 }
 
-func regionSupportsLayer(entry region, requested string) bool {
-	for _, layer := range entry.Layers {
-		if layer == requested {
-			return true
-		}
-	}
-	return false
-}
-
-func regionSupportsAnyLayer(entry region, requested map[string]bool) bool {
-	for _, layer := range entry.Layers {
+func layersSupportAny(regionLayers []string, requested map[string]bool) bool {
+	for _, layer := range regionLayers {
 		if requested[layer] {
 			return true
 		}
@@ -319,25 +385,58 @@ func regionSupportsAnyLayer(entry region, requested map[string]bool) bool {
 	return false
 }
 
-func readTile(request *http.Request, server tileHandler, name string, tile maptile.Tile) ([]byte, bool, error) {
-	if err := request.Context().Err(); err != nil {
-		return nil, false, err
+func intersectLayers(regionLayers []string, requested map[string]bool) map[string]struct{} {
+	result := make(map[string]struct{}, len(requested))
+	for _, layer := range regionLayers {
+		if requested[layer] {
+			result[layer] = struct{}{}
+		}
 	}
-	path := fmt.Sprintf("/%s/%d/%d/%d.mvt", name, tile.Z, tile.X, tile.Y)
-	forwarded, err := http.NewRequestWithContext(request.Context(), http.MethodGet, path, nil)
-	if err != nil {
-		return nil, false, err
+	return result
+}
+
+func readTile(request *http.Request, server tileHandler, name string, tile maptile.Tile) ([]byte, bool, error) {
+	return readTileWithContext(request.Context(), server, name, tile)
+}
+
+func readTileWithContext(requestContext context.Context, server tileHandler, name string, tile maptile.Tile) ([]byte, bool, error) {
+	if operationError := requestContext.Err(); operationError != nil {
+		return nil, false, operationError
+	}
+	if directReader, supported := server.(directTileReader); supported {
+		return directReader.readRawTile(requestContext, name, tile)
+	}
+	path := formatTileStoragePath(name, uint8(tile.Z), tile.X, tile.Y)
+	if getter, supported := server.(tileGetter); supported {
+		status, _, payload := getter.Get(requestContext, path)
+		if operationError := requestContext.Err(); operationError != nil {
+			return nil, false, operationError
+		}
+		if status == http.StatusNoContent {
+			return nil, true, nil
+		}
+		if status != http.StatusOK {
+			return nil, false, fmt.Errorf("tile %s returned %d", path, status)
+		}
+		if len(payload) > maxTilePayloadBytes {
+			return nil, false, errTileTooLarge
+		}
+		return payload, false, nil
+	}
+
+	forwarded, requestError := http.NewRequestWithContext(requestContext, http.MethodGet, path, nil)
+	if requestError != nil {
+		return nil, false, requestError
 	}
 	response := &tileResponse{header: make(http.Header)}
 	server.ServeHTTP(response, forwarded)
-	if err := request.Context().Err(); err != nil {
-		return nil, false, err
+	if operationError := requestContext.Err(); operationError != nil {
+		return nil, false, operationError
 	}
 	if response.err != nil {
 		return nil, false, response.err
 	}
-	// PMTiles uses 204 for an absent tile. A 404 can mean that the configured
-	// archive or zoom is unavailable, including failures while reading storage.
+	// PMTiles использует 204 для отсутствующей плитки; 404 может означать недоступный архив или сбой хранилища.
 	if response.status == http.StatusNoContent {
 		return nil, true, nil
 	}
@@ -348,10 +447,12 @@ func readTile(request *http.Request, server tileHandler, name string, tile mapti
 }
 
 func nearbyTiles(entry region, latitude, longitude, radius float64, maximum int) []maptile.Tile {
-	latitudeDelta := radius / 111195
-	longitudeDelta := radius / (111195 * math.Max(math.Cos(latitude*math.Pi/180), 0.001))
-	south := math.Max(-85.0511, latitude-latitudeDelta)
-	north := math.Min(85.0511, latitude+latitudeDelta)
+	latitudeDelta := radius / metersPerLatitudeDegree
+	south := math.Max(-maxSearchLatitude, latitude-latitudeDelta)
+	north := math.Min(maxSearchLatitude, latitude+latitudeDelta)
+	// Берём широту ближе к полюсу, где градус долготы уже, чтобы не потерять крайние плитки на высоких широтах.
+	polewardLatitude := math.Max(math.Abs(south), math.Abs(north))
+	longitudeDelta := radius / (metersPerLatitudeDegree * math.Max(math.Cos(polewardLatitude*math.Pi/180), 0.001))
 	west, east := longitude-longitudeDelta, longitude+longitudeDelta
 	ranges := [][2]float64{{math.Max(-180, west), math.Min(180, east)}}
 	if west < -180 {
@@ -360,32 +461,34 @@ func nearbyTiles(entry region, latitude, longitude, radius float64, maximum int)
 	if east > 180 {
 		ranges = append(ranges, [2]float64{-180, east - 360})
 	}
-	seen := make(map[maptile.Tile]bool)
+	seen := make(map[maptile.Tile]struct{})
 	var result []maptile.Tile
+	// orb отображает +180 градусов в X=2^zoom, на единицу за последней допустимой плиткой.
+	lastCoordinate := uint32(1)<<entry.Zoom - 1
 	for _, interval := range ranges {
 		// Сначала пересекаем покрытие: высокая детализация не должна сканировать пустой мир.
-		west := math.Max(interval[0], entry.Bounds[0])
-		east := math.Min(interval[1], entry.Bounds[2])
+		clippedWest := math.Max(interval[0], entry.Bounds[0])
+		clippedEast := math.Min(interval[1], entry.Bounds[2])
 		clippedSouth := math.Max(south, entry.Bounds[1])
 		clippedNorth := math.Min(north, entry.Bounds[3])
-		if west > east || clippedSouth > clippedNorth {
+		if clippedWest > clippedEast || clippedSouth > clippedNorth {
 			continue
 		}
-		northwest := maptile.At(orb.Point{west, clippedNorth}, maptile.Zoom(entry.Zoom))
-		southeast := maptile.At(orb.Point{east, clippedSouth}, maptile.Zoom(entry.Zoom))
-		// orb maps +180 degrees to X=2^zoom, one past the last valid tile.
-		lastColumn := uint32(1)<<entry.Zoom - 1
-		northwest.X = min(northwest.X, lastColumn)
-		southeast.X = min(southeast.X, lastColumn)
+		northwest := maptile.At(orb.Point{clippedWest, clippedNorth}, maptile.Zoom(entry.Zoom))
+		southeast := maptile.At(orb.Point{clippedEast, clippedSouth}, maptile.Zoom(entry.Zoom))
+		northwest.X = min(northwest.X, lastCoordinate)
+		southeast.X = min(southeast.X, lastCoordinate)
+		northwest.Y = min(northwest.Y, lastCoordinate)
+		southeast.Y = min(southeast.Y, lastCoordinate)
 		for horizontal := int(northwest.X); horizontal <= int(southeast.X); horizontal++ {
 			for vertical := int(northwest.Y); vertical <= int(southeast.Y); vertical++ {
 				tile := maptile.New(uint32(horizontal), uint32(vertical), maptile.Zoom(entry.Zoom))
 				bounds := tile.Bound()
-				if seen[tile] || bounds.Max[0] < entry.Bounds[0] || bounds.Min[0] > entry.Bounds[2] ||
+				if hasMapKey(seen, tile) || bounds.Max[0] < entry.Bounds[0] || bounds.Min[0] > entry.Bounds[2] ||
 					bounds.Max[1] < entry.Bounds[1] || bounds.Min[1] > entry.Bounds[3] {
 					continue
 				}
-				seen[tile] = true
+				seen[tile] = struct{}{}
 				result = append(result, tile)
 				// Один дополнительный элемент сообщает вызывающему коду о превышении бюджета.
 				if len(result) > maximum {
@@ -397,8 +500,34 @@ func nearbyTiles(entry region, latitude, longitude, radius float64, maximum int)
 	return result
 }
 
+func explicitOSMSourceKey(properties geojson.Properties) (string, bool) {
+	if properties == nil {
+		return "", false
+	}
+	explicit, isString := properties["source_key"].(string)
+	if !isString || !isValidOSMSourceKey(explicit) {
+		return "", false
+	}
+	return explicit, true
+}
+
+func isValidOSMSourceKey(value string) bool {
+	remainder, hasPrefix := strings.CutPrefix(value, "osm:")
+	if !hasPrefix {
+		return false
+	}
+	kind, digits, hasColon := strings.Cut(remainder, ":")
+	if !hasColon {
+		return false
+	}
+	if kind != "node" && kind != "way" && kind != "relation" {
+		return false
+	}
+	return isASCIIUnsignedDigits(digits)
+}
+
 func sourceKey(archive, layer, identifier string, properties geojson.Properties) string {
-	if explicit, ok := properties["source_key"].(string); ok && osmSourceKeyPattern.MatchString(explicit) {
+	if explicit, valid := explicitOSMSourceKey(properties); valid {
 		return explicit
 	}
 	return "archive:" + archive + ":" + layer + ":" + identifier
@@ -424,67 +553,5 @@ func featureIdentifier(value any) (string, bool) {
 		return identifier, identifier != ""
 	default:
 		return "", false
-	}
-}
-
-// geometryDistanceMeters uses a local tangent plane over the capped 250 m radius.
-// Polygon interiors count as zero distance; unknown geometries are ignored.
-func geometryDistanceMeters(geometry orb.Geometry, center orb.Point) float64 {
-	project := func(point orb.Point) orb.Point {
-		longitudeDelta := point[0] - center[0]
-		if longitudeDelta > 180 {
-			longitudeDelta -= 360
-		} else if longitudeDelta < -180 {
-			longitudeDelta += 360
-		}
-		return orb.Point{longitudeDelta * 111195 * math.Cos(center[1]*math.Pi/180), (point[1] - center[1]) * 111195}
-	}
-	switch shape := geometry.(type) {
-	case orb.Point:
-		return planar.Distance(project(shape), orb.Point{})
-	case orb.MultiPoint:
-		nearest := math.Inf(1)
-		for _, point := range shape {
-			nearest = math.Min(nearest, geometryDistanceMeters(point, center))
-		}
-		return nearest
-	case orb.LineString:
-		line := make(orb.LineString, len(shape))
-		for index, point := range shape {
-			line[index] = project(point)
-		}
-		return planar.DistanceFrom(line, orb.Point{})
-	case orb.MultiLineString:
-		nearest := math.Inf(1)
-		for _, line := range shape {
-			nearest = math.Min(nearest, geometryDistanceMeters(line, center))
-		}
-		return nearest
-	case orb.Polygon:
-		polygon := make(orb.Polygon, len(shape))
-		for ringIndex, ring := range shape {
-			polygon[ringIndex] = make(orb.Ring, len(ring))
-			for pointIndex, point := range ring {
-				polygon[ringIndex][pointIndex] = project(point)
-			}
-		}
-		if planar.PolygonContains(polygon, orb.Point{}) {
-			return 0
-		}
-		return planar.DistanceFrom(polygon, orb.Point{})
-	case orb.MultiPolygon:
-		nearest := math.Inf(1)
-		for _, polygon := range shape {
-			nearest = math.Min(nearest, geometryDistanceMeters(polygon, center))
-		}
-		return nearest
-	case orb.Collection:
-		nearest := math.Inf(1)
-		for _, part := range shape {
-			nearest = math.Min(nearest, geometryDistanceMeters(part, center))
-		}
-		return nearest
-	default:
-		return math.Inf(1)
 	}
 }

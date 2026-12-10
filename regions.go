@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 )
 
-// region describes one independently published archive and its searchable layers.
-// Bounds are [west, south, east, north] in WGS84; overlapping regions are allowed.
+// region описывает один независимо опубликованный архив и его слои для поиска.
+// Bounds заданы как [west, south, east, north] в WGS84; пересечение регионов допустимо.
 type region struct {
 	Name            string     `json:"name"`
 	Bounds          [4]float64 `json:"bounds"`
@@ -20,32 +21,28 @@ type region struct {
 }
 
 type regionCatalog struct {
-	Release       string   `json:"release,omitempty"`
-	Regions       []region `json:"regions"`
-	DefaultLayers []string `json:"default_layers"`
+	Release         string   `json:"release,omitempty"`
+	Regions         []region `json:"regions"`
+	DefaultLayers   []string `json:"default_layers"`
+	availableLayers map[string]struct{}
 }
 
-// JSON arrays decoded directly into [4]float64 silently truncate extra values
-// and fill missing or null coordinates with zero. Reject those configurations.
+// Прямое декодирование JSON-массива в [4]float64 молча отбрасывает лишние значения
+// и заполняет отсутствующие или null нулями. Делегируем проверку общему catalogBounds.
 func (entry *region) UnmarshalJSON(data []byte) error {
 	type regionFields region
 	var decoded regionFields
-	value := struct {
+	wrapper := struct {
 		*regionFields
-		Bounds []*float64 `json:"bounds"`
+		Bounds *catalogBounds `json:"bounds"`
 	}{regionFields: &decoded}
-	if err := json.Unmarshal(data, &value); err != nil {
-		return err
+	if operationError := json.Unmarshal(data, &wrapper); operationError != nil {
+		return operationError
 	}
-	if len(value.Bounds) != 4 {
+	if wrapper.Bounds == nil {
 		return fmt.Errorf("region %q bounds must contain exactly four numbers", decoded.Name)
 	}
-	for index, coordinate := range value.Bounds {
-		if coordinate == nil {
-			return fmt.Errorf("region %q bounds must not contain null", decoded.Name)
-		}
-		decoded.Bounds[index] = *coordinate
-	}
+	decoded.Bounds = [4]float64(*wrapper.Bounds)
 	*entry = region(decoded)
 	return nil
 }
@@ -54,58 +51,70 @@ func loadRegionCatalog(path string, archives []string) (regionCatalog, error) {
 	if path == "" {
 		return regionCatalog{}, nil
 	}
-	contents, err := os.ReadFile(path)
-	if err != nil {
-		return regionCatalog{}, fmt.Errorf("read region catalog: %w", err)
+	contents, operationError := os.ReadFile(path)
+	if operationError != nil {
+		return regionCatalog{}, fmt.Errorf("read region catalog: %w", operationError)
+	}
+	if operationError := validateJSON(contents); operationError != nil {
+		return regionCatalog{}, fmt.Errorf("decode region catalog: %w", operationError)
 	}
 	var catalog regionCatalog
-	if err := json.Unmarshal(contents, &catalog); err != nil {
-		return regionCatalog{}, fmt.Errorf("decode region catalog: %w", err)
+	if operationError := json.Unmarshal(contents, &catalog); operationError != nil {
+		return regionCatalog{}, fmt.Errorf("decode region catalog: %w", operationError)
 	}
 	if len(catalog.Regions) == 0 {
 		return regionCatalog{}, errors.New("region catalog must contain at least one region")
 	}
-	allowedArchives := make(map[string]bool, len(archives))
+	allowedArchives := make(map[string]struct{}, len(archives))
 	for _, name := range archives {
-		allowedArchives[name] = true
+		allowedArchives[name] = struct{}{}
 	}
-	seenRegions := make(map[string]bool, len(catalog.Regions))
-	availableLayers := make(map[string]bool)
+	seenRegions := make(map[string]struct{}, len(catalog.Regions))
+	availableLayers := make(map[string]struct{})
 	for _, entry := range catalog.Regions {
-		if !allowedArchives[entry.Name] || seenRegions[entry.Name] || entry.Revision == "" || entry.Zoom == 0 || entry.Zoom > 22 {
+		if _, allowed := allowedArchives[entry.Name]; !allowed ||
+			hasMapKey(seenRegions, entry.Name) ||
+			strings.TrimSpace(entry.Revision) == "" ||
+			entry.Zoom == 0 || entry.Zoom > 22 {
 			return regionCatalog{}, fmt.Errorf("invalid region %q", entry.Name)
 		}
-		seenRegions[entry.Name] = true
+		seenRegions[entry.Name] = struct{}{}
 		west, south, east, north := entry.Bounds[0], entry.Bounds[1], entry.Bounds[2], entry.Bounds[3]
 		for _, coordinate := range entry.Bounds {
 			if math.IsNaN(coordinate) || math.IsInf(coordinate, 0) {
 				return regionCatalog{}, fmt.Errorf("invalid bounds for %q", entry.Name)
 			}
 		}
-		if west < -180 || east > 180 || west >= east || south < -85.0511 || north > 85.0511 || south >= north {
+		if west < -180 || east > 180 || west >= east || south < -maxSearchLatitude || north > maxSearchLatitude || south >= north {
 			return regionCatalog{}, fmt.Errorf("invalid bounds for %q", entry.Name)
 		}
 		if len(entry.Layers) == 0 {
 			return regionCatalog{}, fmt.Errorf("region %q has no searchable layers", entry.Name)
 		}
-		seenLayers := make(map[string]bool)
+		seenLayers := make(map[string]struct{}, len(entry.Layers))
 		for _, layer := range entry.Layers {
-			if !archiveNamePattern.MatchString(layer) || seenLayers[layer] {
+			if !isValidArchiveName(layer) || hasMapKey(seenLayers, layer) {
 				return regionCatalog{}, fmt.Errorf("invalid layer %q in region %q", layer, entry.Name)
 			}
-			seenLayers[layer] = true
-			availableLayers[layer] = true
+			seenLayers[layer] = struct{}{}
+			availableLayers[layer] = struct{}{}
 		}
 	}
 	if len(catalog.DefaultLayers) == 0 {
 		return regionCatalog{}, errors.New("region catalog must define default_layers")
 	}
-	seenDefaults := make(map[string]bool)
+	seenDefaults := make(map[string]struct{}, len(catalog.DefaultLayers))
 	for _, layer := range catalog.DefaultLayers {
-		if !availableLayers[layer] || seenDefaults[layer] {
+		if !hasMapKey(availableLayers, layer) || hasMapKey(seenDefaults, layer) {
 			return regionCatalog{}, fmt.Errorf("invalid default layer %q", layer)
 		}
-		seenDefaults[layer] = true
+		seenDefaults[layer] = struct{}{}
 	}
+	catalog.availableLayers = availableLayers
 	return catalog, nil
+}
+
+func hasMapKey[K comparable, V any](items map[K]V, key K) bool {
+	_, exists := items[key]
+	return exists
 }

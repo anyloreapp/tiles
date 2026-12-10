@@ -7,18 +7,37 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/paulmach/orb/encoding/mvt"
 	"github.com/paulmach/protoscan"
 )
 
-const maxTilePayloadBytes = 8 << 20
-const maxDecodedTileBytes = 32 << 20
+const (
+	maxTilePayloadBytes      = 8 << 20
+	maxDecodedTileBytes      = 32 << 20
+	maxPooledTileBufferBytes = 1 << 20
+
+	mvtTileLayersField      = 3
+	mvtLayerFeaturesField   = 2
+	mvtFeatureGeometryField = 4
+	mvtCommandMoveTo        = 1
+	mvtCommandLineTo        = 2
+	mvtCommandClosePath     = 7
+)
 
 var errTileTooLarge = errors.New("tile exceeds size limit")
 
-// tileResponse bounds the copy made for internal nearby requests. Public tile
-// responses still stream through the PMTiles handler without this restriction.
+var gzipReaderPool sync.Pool
+
+var decompressedTileBufferPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
+// tileResponse ограничивает размер копии для внутренних запросов поиска.
+// Публичная раздача плиток через PMTiles продолжает работать без этого ограничения.
 type tileResponse struct {
 	header http.Header
 	status int
@@ -46,61 +65,55 @@ func (response *tileResponse) Write(payload []byte) (int, error) {
 	return response.body.Write(payload)
 }
 
-func decodeTileMVT(payload []byte) (layers mvt.Layers, err error) {
+func decodeTileMVT(payload []byte) (layers mvt.Layers, operationError error) {
 	return decodeTileMVTWithBudget(payload, nil)
 }
 
-func decodeTileMVTWithBudget(payload []byte, budget *nearbyBudget) (layers mvt.Layers, err error) {
-	// The pinned orb decoder panics for some malformed protobufs (for example,
-	// a feature without geometry). Keep that failure at the storage boundary.
+func decodeTileMVTWithBudget(payload []byte, budget *nearbyBudget) (layers mvt.Layers, operationError error) {
+	// Закреплённый декодер orb паникует на некоторых повреждённых protobuf-сообщениях
+	// (например, при отсутствии геометрии у feature). Изолируем сбой на границе хранилища.
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			layers = nil
-			err = fmt.Errorf("invalid MVT: %v", recovered)
+			operationError = fmt.Errorf("invalid MVT: %v", recovered)
 		}
 	}()
 	if len(payload) > maxTilePayloadBytes {
 		return nil, errTileTooLarge
 	}
 	if budget != nil {
-		if err := reserveSearch(&budget.payloadBytes, len(payload), maxSearchPayloadBytes); err != nil {
-			return nil, err
+		if reserveError := reserveSearch(&budget.payloadBytes, len(payload), maxSearchPayloadBytes); reserveError != nil {
+			return nil, reserveError
 		}
 	}
 	if bytes.HasPrefix(payload, []byte{0x1f, 0x8b}) {
-		reader, err := gzip.NewReader(bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		defer reader.Close()
 		maximum := maxDecodedTileBytes
 		if budget != nil {
 			maximum = min(maximum, maxSearchDecodedBytes-budget.decodedBytes)
+			if maximum < 0 {
+				return nil, errSearchTooLarge
+			}
 		}
-		payload, err = io.ReadAll(io.LimitReader(reader, int64(maximum)+1))
-		if err != nil {
-			return nil, err
+		decompressed, releaseBuffer, decompressError := decompressTilePayload(payload, maximum)
+		if decompressError != nil {
+			return nil, decompressError
 		}
-		if len(payload) > maximum && maximum < maxDecodedTileBytes {
-			return nil, errSearchTooLarge
-		}
-		if len(payload) > maxDecodedTileBytes {
-			return nil, errTileTooLarge
-		}
+		defer releaseBuffer()
+		payload = decompressed
 	}
 	if budget != nil {
-		if err := reserveSearch(&budget.decodedBytes, len(payload), maxSearchDecodedBytes); err != nil {
-			return nil, err
+		if reserveError := reserveSearch(&budget.decodedBytes, len(payload), maxSearchDecodedBytes); reserveError != nil {
+			return nil, reserveError
 		}
 	}
-	// Inspect packed geometry before orb allocates coordinate slices. In orb
-	// v0.10.0 a ClosePath used as a point command bypasses its count bounds check.
-	if err := validateMVTGeometry(payload, []int{3, 2, 4}, budget); err != nil {
-		return nil, err
+	// Проверяем упакованную геометрию до выделения срезов координат в orb:
+	// в orb v0.10.0 команда ClosePath для точек обходит проверку границ счётчика.
+	if validationError := validateMVTTile(payload, budget); validationError != nil {
+		return nil, validationError
 	}
-	layers, err = mvt.Unmarshal(payload)
-	if err != nil {
-		return nil, err
+	layers, operationError = mvt.Unmarshal(payload)
+	if operationError != nil {
+		return nil, operationError
 	}
 	for _, layer := range layers {
 		if layer.Extent == 0 {
@@ -110,72 +123,145 @@ func decodeTileMVTWithBudget(payload []byte, budget *nearbyBudget) (layers mvt.L
 	return layers, nil
 }
 
-// The protobuf field path is Tile.layers -> Layer.features -> Feature.geometry.
-// Scan without constructing a second in-memory copy of the decoded tile.
-func validateMVTGeometry(payload []byte, fieldPath []int, budget *nearbyBudget) error {
-	message := protoscan.New(payload)
-	found := false
-	for message.Next() {
-		if message.FieldNumber() != fieldPath[0] {
-			message.Skip()
+func decompressTilePayload(payload []byte, maximum int) ([]byte, func(), error) {
+	source := bytes.NewReader(payload)
+	var reader *gzip.Reader
+	if pooled := gzipReaderPool.Get(); pooled != nil {
+		reader = pooled.(*gzip.Reader)
+		if resetError := reader.Reset(source); resetError != nil {
+			gzipReaderPool.Put(reader)
+			return nil, nil, resetError
+		}
+	} else {
+		var openError error
+		reader, openError = gzip.NewReader(source)
+		if openError != nil {
+			return nil, nil, openError
+		}
+	}
+	defer func() {
+		_ = reader.Close()
+		gzipReaderPool.Put(reader)
+	}()
+
+	buffer := decompressedTileBufferPool.Get().(*bytes.Buffer)
+	buffer.Reset()
+	releaseBuffer := func() {
+		if buffer.Cap() <= maxPooledTileBufferBytes {
+			buffer.Reset()
+			decompressedTileBufferPool.Put(buffer)
+		}
+	}
+
+	estimatedSize := min(max(len(payload)*4, 4096), min(maximum+1, maxPooledTileBufferBytes))
+	if estimatedSize > 0 {
+		buffer.Grow(estimatedSize)
+	}
+	if _, readError := buffer.ReadFrom(io.LimitReader(reader, int64(maximum)+1)); readError != nil {
+		releaseBuffer()
+		return nil, nil, readError
+	}
+	if buffer.Len() > maximum && maximum < maxDecodedTileBytes {
+		releaseBuffer()
+		return nil, nil, errSearchTooLarge
+	}
+	if buffer.Len() > maxDecodedTileBytes {
+		releaseBuffer()
+		return nil, nil, errTileTooLarge
+	}
+	if closeError := reader.Close(); closeError != nil {
+		releaseBuffer()
+		return nil, nil, closeError
+	}
+	return buffer.Bytes(), releaseBuffer, nil
+}
+
+// validateMVTTile сканирует путь Tile.layers -> Layer.features -> Feature.geometry
+// с переиспользованием сканеров protoscan без выделения памяти на каждую feature.
+func validateMVTTile(payload []byte, budget *nearbyBudget) error {
+	tileMessage := protoscan.New(payload)
+	layerMessage := protoscan.New(nil)
+	featureMessage := protoscan.New(nil)
+	var geometryCommands *protoscan.Iterator
+
+	for tileMessage.Next() {
+		if tileMessage.FieldNumber() != mvtTileLayersField {
+			tileMessage.Skip()
 			continue
 		}
-		found = true
-		if len(fieldPath) > 1 {
-			if len(fieldPath) == 2 && budget != nil {
-				if err := reserveSearch(&budget.features, 1, maxSearchFeatures); err != nil {
-					return err
-				}
-			}
-			child, err := message.MessageData()
-			if err != nil {
-				return err
-			}
-			if err := validateMVTGeometry(child, fieldPath[1:], budget); err != nil {
-				return err
-			}
-			continue
+		layerData, layerDataError := tileMessage.MessageData()
+		if layerDataError != nil {
+			return layerDataError
 		}
-		commands, err := message.Iterator(nil)
-		if err != nil {
-			return err
-		}
-		if !commands.HasNext() {
-			return errors.New("empty MVT geometry")
-		}
-		for commands.HasNext() {
-			value, err := commands.Uint32()
-			if err != nil {
-				return err
-			}
-			command, count := value&7, value>>3
-			if count == 0 || (command != 1 && command != 2 && command != 7) {
-				return errors.New("invalid MVT geometry command")
-			}
-			if command == 7 {
-				if count != 1 {
-					return errors.New("invalid MVT ClosePath count")
-				}
+		layerMessage.Reset(layerData)
+		for layerMessage.Next() {
+			if layerMessage.FieldNumber() != mvtLayerFeaturesField {
+				layerMessage.Skip()
 				continue
 			}
 			if budget != nil {
-				if err := reserveSearch(&budget.vertices, int(count), maxSearchVertices); err != nil {
-					return err
+				if reserveError := reserveSearch(&budget.features, 1, maxSearchFeatures); reserveError != nil {
+					return reserveError
 				}
 			}
-			// Reading validates truncated streams before any coordinate allocation.
-			for index := uint32(0); index < 2*count; index++ {
-				if _, err := commands.Uint32(); err != nil {
-					return err
+			featureData, featureDataError := layerMessage.MessageData()
+			if featureDataError != nil {
+				return featureDataError
+			}
+			featureMessage.Reset(featureData)
+			foundGeometry := false
+			for featureMessage.Next() {
+				if featureMessage.FieldNumber() != mvtFeatureGeometryField {
+					featureMessage.Skip()
+					continue
 				}
+				foundGeometry = true
+				var iteratorError error
+				geometryCommands, iteratorError = featureMessage.Iterator(geometryCommands)
+				if iteratorError != nil {
+					return iteratorError
+				}
+				if !geometryCommands.HasNext() {
+					return errors.New("empty MVT geometry")
+				}
+				for geometryCommands.HasNext() {
+					commandValue, readError := geometryCommands.Uint32()
+					if readError != nil {
+						return readError
+					}
+					command, count := commandValue&7, commandValue>>3
+					if count == 0 || (command != mvtCommandMoveTo && command != mvtCommandLineTo && command != mvtCommandClosePath) {
+						return errors.New("invalid MVT geometry command")
+					}
+					if command == mvtCommandClosePath {
+						if count != 1 {
+							return errors.New("invalid MVT ClosePath count")
+						}
+						continue
+					}
+					if budget != nil {
+						if reserveError := reserveSearch(&budget.vertices, int(count), maxSearchVertices); reserveError != nil {
+							return reserveError
+						}
+					}
+					// Вычитываем все параметры команды, чтобы отсечь обрезанный поток до аллокаций.
+					for parameterIndex := uint32(0); parameterIndex < 2*count; parameterIndex++ {
+						if _, readError := geometryCommands.Uint32(); readError != nil {
+							return readError
+						}
+					}
+				}
+			}
+			if featureError := featureMessage.Err(); featureError != nil {
+				return featureError
+			}
+			if !foundGeometry {
+				return errors.New("missing MVT geometry")
 			}
 		}
+		if layerError := layerMessage.Err(); layerError != nil {
+			return layerError
+		}
 	}
-	if err := message.Err(); err != nil {
-		return err
-	}
-	if len(fieldPath) == 1 && !found {
-		return errors.New("missing MVT geometry")
-	}
-	return nil
+	return tileMessage.Err()
 }

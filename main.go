@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -10,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,8 +18,16 @@ import (
 	_ "gocloud.dev/blob/s3blob"
 )
 
-var archiveNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-var coordinatePattern = regexp.MustCompile(`^[0-9]+$`)
+const (
+	defaultHTTPAddress         = ":8000"
+	defaultMapName             = "Anylore"
+	defaultCacheSizeMB         = 64
+	defaultMaxConcurrency      = 16
+	defaultRequestTimeout      = 10 * time.Second
+	defaultReleasePollInterval = 30 * time.Second
+	maxArchiveTileZoom         = 30
+	maxRequestHeaderBytes      = 64 << 10
+)
 
 type configuration struct {
 	address             string
@@ -43,212 +49,289 @@ type configuration struct {
 
 func main() {
 	logger := log.New(os.Stdout, "tiles: ", log.LstdFlags)
-	config, err := loadConfiguration()
-	if err != nil {
-		logger.Fatal(err)
-	}
-	var catalog regionCatalog
-	if config.activeReleaseKey == "" {
-		catalog, err = loadRegionCatalog(config.regionsFile, config.archives)
-		if err != nil {
-			logger.Fatal(err)
-		}
-	}
-	shutdownContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	shutdownContext, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 
-	tileServer, err := pmtiles.NewServer(config.bucketURL, config.prefix, logger, config.cacheSizeMB, config.publicURL)
-	if err != nil {
-		logger.Fatal(err)
-	}
-	tileServer.Start()
-	var packages *packageService
-	if config.activeReleaseKey != "" {
-		storage, err := openReleaseStorage(shutdownContext, config.bucketURL)
-		if err != nil {
-			logger.Fatal(err)
-		}
-		defer storage.bucket.Close()
-		manager := newReleaseManager(storage, config.activeReleaseKey)
-		manager.loadTimeout = config.releaseLoadTimeout
-		defer manager.close()
-		checkingContext, cancel := context.WithTimeout(shutdownContext, config.releaseLoadTimeout)
-		err = manager.refresh(checkingContext)
-		cancel()
-		if err != nil {
-			logger.Fatalf("load active map release: %v", err)
-		}
-		packages = &packageService{releases: manager, tiles: tileServer, publicURL: config.publicURL, mapName: config.mapName}
-		pollContext, cancelPoll := context.WithCancel(shutdownContext)
-		pollDone := make(chan struct{})
-		go func() { defer close(pollDone); manager.poll(pollContext, config.releasePollInterval, logger) }()
-		defer func() { cancelPoll(); <-pollDone }()
-		logger.Printf("loaded map release %s", manager.current().catalog.Release)
-	}
-
-	handler := newApplicationHandler(tileServer, config.archives, config.aliases, catalog, packages, config.requestTimeout, config.maxConcurrency)
-	if len(config.corsAllowedOrigins) > 0 {
-		handler = withCORS(handler, config.corsAllowedOrigins)
-	}
-	writeTimeout := max(15*time.Second, config.requestTimeout+5*time.Second)
-	httpServer := &http.Server{
-		Addr:              config.address,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      writeTimeout,
-		IdleTimeout:       60 * time.Second,
-	}
-	logger.Printf("listening on %s", config.address)
-	if err := runHTTPServer(shutdownContext, httpServer, httpServer.ListenAndServe); err != nil {
-		logger.Fatal(err)
+	if operationError := runServer(shutdownContext, logger); operationError != nil {
+		logger.Fatal(operationError)
 	}
 }
 
+// runServer выделен из main, чтобы все отложенные закрытия ресурсов гарантированно выполнялись при ошибке.
+func runServer(shutdownContext context.Context, logger *log.Logger) error {
+	serviceConfiguration, operationError := loadConfiguration()
+	if operationError != nil {
+		return operationError
+	}
+	var catalog regionCatalog
+	if serviceConfiguration.activeReleaseKey == "" {
+		catalog, operationError = loadRegionCatalog(serviceConfiguration.regionsFile, serviceConfiguration.archives)
+		if operationError != nil {
+			return operationError
+		}
+	}
+
+	tileServer, operationError := pmtiles.NewServer(
+		serviceConfiguration.bucketURL,
+		serviceConfiguration.prefix,
+		logger,
+		serviceConfiguration.cacheSizeMB,
+		serviceConfiguration.publicURL,
+	)
+	if operationError != nil {
+		return operationError
+	}
+	tileServer.Start()
+
+	var packages *packageService
+	if serviceConfiguration.activeReleaseKey != "" {
+		storage, storageError := openReleaseStorage(shutdownContext, serviceConfiguration.bucketURL)
+		if storageError != nil {
+			return storageError
+		}
+		defer storage.bucket.Close()
+
+		manager := newReleaseManager(storage, serviceConfiguration.activeReleaseKey)
+		manager.loadTimeout = serviceConfiguration.releaseLoadTimeout
+		defer manager.close()
+
+		checkingContext, cancelCheck := context.WithTimeout(shutdownContext, serviceConfiguration.releaseLoadTimeout)
+		refreshError := manager.refresh(checkingContext)
+		cancelCheck()
+		if refreshError != nil {
+			return fmt.Errorf("load active map release: %w", refreshError)
+		}
+		packages = &packageService{
+			releases:  manager,
+			tiles:     tileServer,
+			publicURL: serviceConfiguration.publicURL,
+			mapName:   serviceConfiguration.mapName,
+		}
+		pollContext, cancelPoll := context.WithCancel(shutdownContext)
+		pollDone := make(chan struct{})
+		go func() {
+			defer close(pollDone)
+			manager.poll(pollContext, serviceConfiguration.releasePollInterval, logger)
+		}()
+		defer func() {
+			cancelPoll()
+			<-pollDone
+		}()
+		logger.Printf("loaded map release %s", manager.current().catalog.Release)
+	}
+
+	handler := newApplicationHandler(
+		tileServer,
+		serviceConfiguration.archives,
+		serviceConfiguration.aliases,
+		catalog,
+		packages,
+		serviceConfiguration.requestTimeout,
+		serviceConfiguration.maxConcurrency,
+	)
+	if len(serviceConfiguration.corsAllowedOrigins) > 0 {
+		handler = withCORS(handler, serviceConfiguration.corsAllowedOrigins)
+	}
+	writeTimeout := max(15*time.Second, serviceConfiguration.requestTimeout+5*time.Second)
+	httpServer := &http.Server{
+		Addr:              serviceConfiguration.address,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    maxRequestHeaderBytes,
+	}
+	logger.Printf("listening on %s", serviceConfiguration.address)
+	return runHTTPServer(shutdownContext, httpServer, httpServer.ListenAndServe)
+}
+
 func loadConfiguration() (configuration, error) {
-	config := configuration{
-		address:             os.Getenv("HTTP_ADDRESS"),
+	serviceConfiguration := configuration{
+		address:             strings.TrimSpace(os.Getenv("HTTP_ADDRESS")),
 		bucketURL:           strings.TrimSpace(os.Getenv("TILE_BUCKET_URL")),
 		prefix:              strings.Trim(strings.TrimSpace(os.Getenv("TILE_PREFIX")), "/"),
 		publicURL:           strings.TrimRight(strings.TrimSpace(os.Getenv("TILE_PUBLIC_URL")), "/"),
 		regionsFile:         strings.TrimSpace(os.Getenv("TILE_REGIONS_FILE")),
 		activeReleaseKey:    strings.TrimSpace(os.Getenv("TILE_ACTIVE_RELEASE_KEY")),
-		releasePollInterval: 30 * time.Second,
+		releasePollInterval: defaultReleasePollInterval,
 		releaseLoadTimeout:  releaseLoadTimeout,
-		cacheSizeMB:         64,
-		maxConcurrency:      16,
-		requestTimeout:      10 * time.Second,
+		cacheSizeMB:         defaultCacheSizeMB,
+		maxConcurrency:      defaultMaxConcurrency,
+		requestTimeout:      defaultRequestTimeout,
 		mapName:             strings.TrimSpace(os.Getenv("TILE_MAP_NAME")),
 	}
-	if config.mapName == "" {
-		config.mapName = "Anylore"
+	if serviceConfiguration.mapName == "" {
+		serviceConfiguration.mapName = defaultMapName
 	}
-	if config.address == "" {
-		config.address = ":8000"
+	if serviceConfiguration.address == "" {
+		serviceConfiguration.address = defaultHTTPAddress
 	}
-	if config.bucketURL == "" {
-		return config, errors.New("TILE_BUCKET_URL is required")
+	if serviceConfiguration.bucketURL == "" {
+		return serviceConfiguration, errors.New("TILE_BUCKET_URL is required")
 	}
-	if config.publicURL == "" {
-		return config, errors.New("TILE_PUBLIC_URL is required")
+	if serviceConfiguration.publicURL == "" {
+		return serviceConfiguration, errors.New("TILE_PUBLIC_URL is required")
 	}
-	parsedURL, err := url.Parse(config.publicURL)
-	if err != nil || (parsedURL.Scheme != "https" && parsedURL.Scheme != "http") || parsedURL.Host == "" || parsedURL.RawQuery != "" || parsedURL.Fragment != "" {
-		return config, errors.New("TILE_PUBLIC_URL must be an absolute HTTP(S) URL")
+	parsedURL, parseError := url.Parse(serviceConfiguration.publicURL)
+	if parseError != nil ||
+		(parsedURL.Scheme != "https" && parsedURL.Scheme != "http") ||
+		parsedURL.Host == "" ||
+		parsedURL.User != nil ||
+		parsedURL.ForceQuery ||
+		parsedURL.RawQuery != "" ||
+		parsedURL.Fragment != "" {
+		return serviceConfiguration, errors.New("TILE_PUBLIC_URL must be an absolute HTTP(S) URL")
 	}
 	if !strings.HasSuffix(parsedURL.Path, "/tiles") {
-		return config, errors.New("TILE_PUBLIC_URL must end with /tiles")
+		return serviceConfiguration, errors.New("TILE_PUBLIC_URL must end with /tiles")
 	}
-	if config.activeReleaseKey != "" {
-		if !validStorageKey(config.activeReleaseKey) || config.prefix != "" {
-			return config, errors.New("package mode requires a valid TILE_ACTIVE_RELEASE_KEY and empty TILE_PREFIX")
+
+	packageMode := serviceConfiguration.activeReleaseKey != ""
+	if packageMode {
+		if !validStorageKey(serviceConfiguration.activeReleaseKey) || serviceConfiguration.prefix != "" {
+			return serviceConfiguration, errors.New("package mode requires a valid TILE_ACTIVE_RELEASE_KEY and empty TILE_PREFIX")
 		}
-		if value := strings.TrimSpace(os.Getenv("TILE_RELEASE_POLL_INTERVAL")); value != "" {
-			interval, err := time.ParseDuration(value)
-			if err != nil || interval < time.Second || interval > time.Hour {
-				return config, errors.New("TILE_RELEASE_POLL_INTERVAL must be between 1s and 1h")
-			}
-			config.releasePollInterval = interval
+		var durationError error
+		serviceConfiguration.releasePollInterval, durationError = parseEnvDuration("TILE_RELEASE_POLL_INTERVAL", defaultReleasePollInterval, time.Second, time.Hour)
+		if durationError != nil {
+			return serviceConfiguration, durationError
 		}
-		if value := strings.TrimSpace(os.Getenv("TILE_RELEASE_LOAD_TIMEOUT")); value != "" {
-			duration, err := time.ParseDuration(value)
-			if err != nil || duration < time.Second || duration > 30*time.Minute {
-				return config, errors.New("TILE_RELEASE_LOAD_TIMEOUT must be between 1s and 30m")
-			}
-			config.releaseLoadTimeout = duration
+		serviceConfiguration.releaseLoadTimeout, durationError = parseEnvDuration("TILE_RELEASE_LOAD_TIMEOUT", releaseLoadTimeout, time.Second, 30*time.Minute)
+		if durationError != nil {
+			return serviceConfiguration, durationError
 		}
 	}
 
-	seen := make(map[string]bool)
-	for _, rawName := range strings.Split(os.Getenv("TILE_ARCHIVES"), ",") {
-		name := strings.TrimSpace(rawName)
-		if name == "" && config.activeReleaseKey != "" && strings.TrimSpace(os.Getenv("TILE_ARCHIVES")) == "" {
-			continue
+	seenArchives := make(map[string]struct{})
+	rawArchives := strings.TrimSpace(os.Getenv("TILE_ARCHIVES"))
+	if rawArchives != "" || !packageMode {
+		for _, rawName := range strings.Split(rawArchives, ",") {
+			name := strings.TrimSpace(rawName)
+			if !isValidArchiveName(name) || name == "catalog" || (packageMode && name == "world") {
+				return serviceConfiguration, fmt.Errorf("invalid archive name %q in TILE_ARCHIVES", name)
+			}
+			if hasMapKey(seenArchives, name) {
+				return serviceConfiguration, fmt.Errorf("duplicate archive name %q", name)
+			}
+			seenArchives[name] = struct{}{}
+			serviceConfiguration.archives = append(serviceConfiguration.archives, name)
 		}
-		if !archiveNamePattern.MatchString(name) || name == "catalog" || (config.activeReleaseKey != "" && name == "world") {
-			return config, fmt.Errorf("invalid archive name %q in TILE_ARCHIVES", name)
-		}
-		if seen[name] {
-			return config, fmt.Errorf("duplicate archive name %q", name)
-		}
-		seen[name] = true
-		config.archives = append(config.archives, name)
 	}
-	config.aliases = make(map[string]string)
-	for _, rawAlias := range strings.Split(strings.TrimSpace(os.Getenv("TILE_ALIASES")), ",") {
-		if rawAlias == "" {
-			continue
+
+	serviceConfiguration.aliases = make(map[string]string)
+	if rawAliases := strings.TrimSpace(os.Getenv("TILE_ALIASES")); rawAliases != "" {
+		for _, rawAlias := range strings.Split(rawAliases, ",") {
+			trimmed := strings.TrimSpace(rawAlias)
+			alias, target, hasSeparator := strings.Cut(trimmed, "=")
+			if !hasSeparator {
+				return serviceConfiguration, fmt.Errorf("invalid archive alias %q", rawAlias)
+			}
+			alias, target = strings.TrimSpace(alias), strings.TrimSpace(target)
+			packageTarget := packageMode && target == "world"
+			if !isValidArchiveName(alias) ||
+				alias == "catalog" ||
+				(packageMode && alias == "world") ||
+				(!hasMapKey(seenArchives, target) && !packageTarget) ||
+				hasMapKey(seenArchives, alias) ||
+				serviceConfiguration.aliases[alias] != "" {
+				return serviceConfiguration, fmt.Errorf("invalid archive alias %q", rawAlias)
+			}
+			serviceConfiguration.aliases[alias] = target
 		}
-		pair := strings.SplitN(strings.TrimSpace(rawAlias), "=", 2)
-		if len(pair) != 2 {
-			return config, fmt.Errorf("invalid archive alias %q", rawAlias)
-		}
-		alias, target := strings.TrimSpace(pair[0]), strings.TrimSpace(pair[1])
-		packageTarget := config.activeReleaseKey != "" && target == "world"
-		if !archiveNamePattern.MatchString(alias) || alias == "catalog" || (config.activeReleaseKey != "" && alias == "world") || (!seen[target] && !packageTarget) || seen[alias] || config.aliases[alias] != "" {
-			return config, fmt.Errorf("invalid archive alias %q", rawAlias)
-		}
-		config.aliases[alias] = target
 	}
-	if value := strings.TrimSpace(os.Getenv("TILE_CACHE_SIZE_MB")); value != "" {
-		parsed, err := strconv.Atoi(value)
-		if err != nil || parsed < 1 || parsed > 4096 {
-			return config, errors.New("TILE_CACHE_SIZE_MB must be between 1 and 4096")
-		}
-		config.cacheSizeMB = parsed
+
+	var limitError error
+	serviceConfiguration.cacheSizeMB, limitError = parseEnvInt("TILE_CACHE_SIZE_MB", defaultCacheSizeMB, 1, 4096)
+	if limitError != nil {
+		return serviceConfiguration, limitError
 	}
-	if value := strings.TrimSpace(os.Getenv("TILE_MAX_CONCURRENCY")); value != "" {
-		parsed, err := strconv.Atoi(value)
-		if err != nil || parsed < 1 || parsed > 512 {
-			return config, errors.New("TILE_MAX_CONCURRENCY must be between 1 and 512")
-		}
-		config.maxConcurrency = parsed
+	serviceConfiguration.maxConcurrency, limitError = parseEnvInt("TILE_MAX_CONCURRENCY", defaultMaxConcurrency, 1, 512)
+	if limitError != nil {
+		return serviceConfiguration, limitError
 	}
-	if value := strings.TrimSpace(os.Getenv("TILE_REQUEST_TIMEOUT")); value != "" {
-		duration, err := time.ParseDuration(value)
-		if err != nil || duration < time.Second || duration > 5*time.Minute {
-			return config, errors.New("TILE_REQUEST_TIMEOUT must be between 1s and 5m")
-		}
-		config.requestTimeout = duration
+	serviceConfiguration.requestTimeout, limitError = parseEnvDuration("TILE_REQUEST_TIMEOUT", defaultRequestTimeout, time.Second, 5*time.Minute)
+	if limitError != nil {
+		return serviceConfiguration, limitError
 	}
+
 	if rawOrigins := strings.TrimSpace(os.Getenv("TILE_CORS_ALLOWED_ORIGINS")); rawOrigins != "" {
-		seenOrigin := make(map[string]bool)
+		seenOrigin := make(map[string]struct{})
 		for _, rawOrigin := range strings.Split(rawOrigins, ",") {
 			origin := strings.TrimRight(strings.TrimSpace(rawOrigin), "/")
 			if origin == "" {
-				return config, errors.New("empty entry in TILE_CORS_ALLOWED_ORIGINS")
+				return serviceConfiguration, errors.New("empty entry in TILE_CORS_ALLOWED_ORIGINS")
 			}
 			if origin != "*" {
-				parsedOrigin, err := url.Parse(origin)
-				if err != nil || (parsedOrigin.Scheme != "http" && parsedOrigin.Scheme != "https") ||
-					parsedOrigin.Host == "" || parsedOrigin.Path != "" || parsedOrigin.RawQuery != "" || parsedOrigin.Fragment != "" {
-					return config, fmt.Errorf("invalid origin %q in TILE_CORS_ALLOWED_ORIGINS", origin)
+				parsedOrigin, originError := url.Parse(origin)
+				if originError != nil ||
+					(parsedOrigin.Scheme != "http" && parsedOrigin.Scheme != "https") ||
+					parsedOrigin.Host == "" ||
+					parsedOrigin.User != nil ||
+					parsedOrigin.Path != "" ||
+					parsedOrigin.ForceQuery ||
+					parsedOrigin.RawQuery != "" ||
+					parsedOrigin.Fragment != "" {
+					return serviceConfiguration, fmt.Errorf("invalid origin %q in TILE_CORS_ALLOWED_ORIGINS", origin)
 				}
 			}
-			if !seenOrigin[origin] {
-				seenOrigin[origin] = true
-				config.corsAllowedOrigins = append(config.corsAllowedOrigins, origin)
+			if !hasMapKey(seenOrigin, origin) {
+				seenOrigin[origin] = struct{}{}
+				serviceConfiguration.corsAllowedOrigins = append(serviceConfiguration.corsAllowedOrigins, origin)
 			}
 		}
-		if seenOrigin["*"] && len(config.corsAllowedOrigins) > 1 {
-			return config, errors.New("TILE_CORS_ALLOWED_ORIGINS cannot mix '*' with specific origins")
+		if hasMapKey(seenOrigin, "*") && len(serviceConfiguration.corsAllowedOrigins) > 1 {
+			return serviceConfiguration, errors.New("TILE_CORS_ALLOWED_ORIGINS cannot mix '*' with specific origins")
 		}
 	}
-	return config, nil
+	return serviceConfiguration, nil
+}
+
+func parseEnvInt(name string, defaultValue, minimum, maximum int) (int, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return defaultValue, nil
+	}
+	parsed, operationError := strconv.Atoi(value)
+	if operationError != nil || parsed < minimum || parsed > maximum {
+		return 0, fmt.Errorf("%s must be between %d and %d", name, minimum, maximum)
+	}
+	return parsed, nil
+}
+
+func parseEnvDuration(name string, defaultValue, minimum, maximum time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return defaultValue, nil
+	}
+	parsed, operationError := time.ParseDuration(value)
+	if operationError != nil || parsed < minimum || parsed > maximum {
+		return 0, fmt.Errorf("%s must be between %s and %s", name, minimum, maximum)
+	}
+	return parsed, nil
 }
 
 func withCORS(next http.Handler, allowedOrigins []string) http.Handler {
 	wildcard := len(allowedOrigins) == 1 && allowedOrigins[0] == "*"
-	allowed := make(map[string]bool, len(allowedOrigins))
+	allowed := make(map[string]struct{}, len(allowedOrigins))
 	for _, origin := range allowedOrigins {
-		allowed[origin] = true
+		allowed[origin] = struct{}{}
 	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		origin := request.Header.Get("Origin")
 		if !wildcard {
 			writer.Header().Add("Vary", "Origin")
 		}
-		permitted := origin != "" && (wildcard || allowed[origin])
-		if permitted {
+		permittedOrigin := origin != "" && (wildcard || hasMapKey(allowed, origin))
+		// При wildcard '*' отправляем Access-Control-Allow-Origin даже без заголовка Origin,
+		// чтобы CDN без Vary: Origin не закэшировал иммутабельный тайл без CORS-заголовков.
+		if wildcard && request.Method != http.MethodOptions {
+			writer.Header().Set("Access-Control-Allow-Origin", "*")
+			writer.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+			writer.Header().Set("Access-Control-Allow-Headers", "If-None-Match, If-Modified-Since")
+			writer.Header().Set("Access-Control-Expose-Headers", "ETag, X-Map-Release")
+			writer.Header().Set("Access-Control-Max-Age", "86400")
+		} else if permittedOrigin {
 			if wildcard {
 				writer.Header().Set("Access-Control-Allow-Origin", "*")
 			} else {
@@ -261,7 +344,7 @@ func withCORS(next http.Handler, allowedOrigins []string) http.Handler {
 		}
 		if request.Method == http.MethodOptions {
 			writer.Header().Set("X-Robots-Tag", "noindex, nofollow")
-			if !permitted {
+			if !permittedOrigin {
 				http.Error(writer, "origin not allowed", http.StatusForbidden)
 				return
 			}
@@ -277,7 +360,7 @@ type tileHandler interface {
 }
 
 func newHandler(tileServer tileHandler, archives []string, aliases map[string]string, catalog regionCatalog) http.Handler {
-	return newBoundedHandler(tileServer, archives, aliases, catalog, 10*time.Second, 16)
+	return newBoundedHandler(tileServer, archives, aliases, catalog, defaultRequestTimeout, defaultMaxConcurrency)
 }
 
 func newBoundedHandler(tileServer tileHandler, archives []string, aliases map[string]string, catalog regionCatalog, timeout time.Duration, concurrency int) http.Handler {
@@ -285,21 +368,17 @@ func newBoundedHandler(tileServer tileHandler, archives []string, aliases map[st
 }
 
 func newApplicationHandler(tileServer tileHandler, archives []string, aliases map[string]string, catalog regionCatalog, packages *packageService, timeout time.Duration, concurrency int) http.Handler {
-	// Занятый слот освобождает сам обработчик, даже если клиент уже получил timeout.
-	// Поэтому медленное хранилище не порождает неограниченное число фоновых чтений.
-	reading := make(chan struct{}, concurrency)
-	bounded := http.TimeoutHandler(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		select {
-		case reading <- struct{}{}:
-			defer func() { <-reading }()
-		default:
-			writer.Header().Set("Retry-After", "1")
-			http.Error(writer, "tile service is busy", http.StatusServiceUnavailable)
-			return
-		}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	// Слот захватываем до http.TimeoutHandler, чтобы перегрузка сразу возвращала 503 без
+	// лишних горутин и буферов, но освобождаем внутри обработчика — даже после истечения timeout.
+	readingSlots := make(chan struct{}, concurrency)
+	timeoutHandler := http.TimeoutHandler(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		defer func() { <-readingSlots }()
 		if packages != nil {
-			if _, matches := packageRoute(request.URL.Path, nil); matches {
-				packages.ServeHTTP(writer, request)
+			if route, matched := parsePackageRoute(request.URL.Path, nil); matched {
+				packages.serveRoute(writer, request, route)
 				return
 			}
 		}
@@ -309,12 +388,44 @@ func newApplicationHandler(tileServer tileHandler, archives []string, aliases ma
 		}
 		tileServer.ServeHTTP(writer, request)
 	}), timeout, "tile request timed out\n")
+
+	runBounded := func(writer http.ResponseWriter, request *http.Request) {
+		select {
+		case readingSlots <- struct{}{}:
+		default:
+			writer.Header().Set("Cache-Control", "no-store")
+			writer.Header().Set("Retry-After", "1")
+			http.Error(writer, "tile service is busy", http.StatusServiceUnavailable)
+			return
+		}
+		timeoutHandler.ServeHTTP(writer, request)
+	}
+
 	allowed := make(map[string]string, len(archives)+len(aliases))
-	for _, name := range archives {
+	archiveNames := make([]string, len(archives))
+	copy(archiveNames, archives)
+	for _, name := range archiveNames {
 		allowed[name] = name
 	}
 	for alias, target := range aliases {
 		allowed[alias] = target
+	}
+
+	// В режиме именованных архивов метаданные неизменны за время жизни процесса: кодируем их один раз.
+	staticCatalogJSON, hasStaticCatalog := encodedJSON{}, false
+	staticRegionsJSON, hasStaticRegions := encodedJSON{}, false
+	var packageCatalogTiles []string
+	if packages == nil {
+		if encoded, encodeError := encodeJSON(map[string][]string{"tiles": archiveNames}); encodeError == nil {
+			staticCatalogJSON, hasStaticCatalog = encoded, true
+		}
+		if encoded, encodeError := encodeJSON(catalog); encodeError == nil {
+			staticRegionsJSON, hasStaticRegions = encoded, true
+		}
+	} else {
+		packageCatalogTiles = make([]string, 0, len(archiveNames)+1)
+		packageCatalogTiles = append(packageCatalogTiles, archiveNames...)
+		packageCatalogTiles = append(packageCatalogTiles, "world")
 	}
 
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -330,79 +441,123 @@ func newApplicationHandler(tileServer tileHandler, archives []string, aliases ma
 		}
 		if request.URL.Path == "/tiles/catalog" {
 			if packages != nil {
-				serveMapJSON(writer, request, map[string]any{"tiles": append(append([]string{}, archives...), "world"), "release": packages.releases.current().catalog.Release}, false)
+				current := packages.releases.current()
+				if current == nil {
+					writer.Header().Set("Cache-Control", "no-store")
+					http.Error(writer, "map release is not ready", http.StatusServiceUnavailable)
+					return
+				}
+				serveMapJSON(writer, request, map[string]any{
+					"tiles":   packageCatalogTiles,
+					"release": current.catalog.Release,
+				}, false)
 				return
 			}
-			writer.Header().Set("Content-Type", "application/json")
-			if request.Method == http.MethodHead {
+			if hasStaticCatalog {
+				serveEncodedJSON(writer, request, staticCatalogJSON, false)
 				return
 			}
-			_ = json.NewEncoder(writer).Encode(map[string][]string{"tiles": archives})
+			serveMapJSON(writer, request, map[string][]string{"tiles": archiveNames}, false)
 			return
 		}
 		if packages != nil {
-			if path, matches := packageRoute(request.URL.Path, aliases); matches {
+			if route, matched := parsePackageRoute(request.URL.Path, aliases); matched {
+				if route.kind == packageRouteInvalid {
+					http.NotFound(writer, request)
+					return
+				}
 				writer.Header().Set("Cache-Control", "no-store")
-				forwarded := request.Clone(request.Context())
-				forwarded.URL.Path, forwarded.URL.RawPath = path, ""
-				bounded.ServeHTTP(writer, forwarded)
+				runBounded(writer, rewriteRequestPath(request, route.canonicalPath))
 				return
 			}
 		}
 		if request.URL.Path == "/regions" {
-			writer.Header().Set("Content-Type", "application/json")
-			if request.Method == http.MethodHead {
+			if hasStaticRegions {
+				serveEncodedJSON(writer, request, staticRegionsJSON, false)
 				return
 			}
-			_ = json.NewEncoder(writer).Encode(catalog)
+			serveMapJSON(writer, request, catalog, false)
 			return
 		}
 		if request.URL.Path == "/objects/nearby" {
-			bounded.ServeHTTP(writer, request)
+			runBounded(writer, request)
 			return
 		}
-		path, ok := archivePath(request.URL.Path, allowed)
-		if !ok {
+		path, valid := archivePath(request.URL.Path, allowed)
+		if !valid {
 			http.NotFound(writer, request)
 			return
 		}
-		forwarded := request.Clone(request.Context())
-		forwarded.URL.Path = path
-		forwarded.URL.RawPath = ""
-		bounded.ServeHTTP(writer, forwarded)
+		runBounded(writer, rewriteRequestPath(request, path))
 	})
 }
 
-func archivePath(requestPath string, allowed map[string]string) (string, bool) {
-	if !strings.HasPrefix(requestPath, "/tiles/") {
-		return "", false
+// rewriteRequestPath поверхностно копирует Request и URL, избегая глубокого клонирования заголовков на каждом тайле.
+func rewriteRequestPath(request *http.Request, canonicalPath string) *http.Request {
+	if request.URL.Path == canonicalPath && request.URL.RawPath == "" {
+		return request
 	}
-	parts := strings.Split(strings.TrimPrefix(requestPath, "/tiles/"), "/")
-	if len(parts) == 1 && allowed[parts[0]] != "" {
-		return "/" + allowed[parts[0]] + ".json", true
-	}
-	if len(parts) != 4 || allowed[parts[0]] == "" {
-		return "", false
-	}
-	parts[0] = allowed[parts[0]]
-	parts[3] = strings.TrimSuffix(parts[3], ".mvt")
-	if !validCoordinates(parts[1], parts[2], parts[3]) {
-		return "", false
-	}
-	return "/" + strings.Join(parts, "/") + ".mvt", true
+	forwarded := *request
+	forwardedURL := *request.URL
+	forwardedURL.Path = canonicalPath
+	forwardedURL.RawPath = ""
+	forwarded.URL = &forwardedURL
+	return &forwarded
 }
 
-func validCoordinates(zoom, horizontal, vertical string) bool {
-	for _, coordinate := range []string{zoom, horizontal, vertical} {
-		if !coordinatePattern.MatchString(coordinate) {
+func archivePath(requestPath string, allowed map[string]string) (string, bool) {
+	remainder, hasPrefix := strings.CutPrefix(requestPath, "/tiles/")
+	if !hasPrefix || remainder == "" {
+		return "", false
+	}
+	name, rest, hasSlash := strings.Cut(remainder, "/")
+	target := allowed[name]
+	if target == "" {
+		return "", false
+	}
+	if !hasSlash {
+		return "/" + target + ".json", true
+	}
+	zoomText, rest, hasSecondSlash := strings.Cut(rest, "/")
+	if !hasSecondSlash {
+		return "", false
+	}
+	columnText, rowSegment, hasThirdSlash := strings.Cut(rest, "/")
+	if !hasThirdSlash || strings.ContainsRune(rowSegment, '/') {
+		return "", false
+	}
+	rowText := strings.TrimSuffix(rowSegment, ".mvt")
+	if _, _, _, valid := parseTileCoordinates(zoomText, columnText, rowText, maxArchiveTileZoom); !valid {
+		return "", false
+	}
+	return "/" + target + "/" + zoomText + "/" + columnText + "/" + rowText + ".mvt", true
+}
+
+func parseTileCoordinates(zoomText, columnText, rowText string, maxZoom uint8) (uint8, uint32, uint32, bool) {
+	if !isASCIIUnsignedDigits(zoomText) || !isASCIIUnsignedDigits(columnText) || !isASCIIUnsignedDigits(rowText) {
+		return 0, 0, 0, false
+	}
+	zoom, zoomError := strconv.ParseUint(zoomText, 10, 8)
+	column, columnError := strconv.ParseUint(columnText, 10, 32)
+	row, rowError := strconv.ParseUint(rowText, 10, 32)
+	if zoomError != nil || columnError != nil || rowError != nil || zoom > uint64(maxZoom) {
+		return 0, 0, 0, false
+	}
+	limit := uint64(1) << zoom
+	if column >= limit || row >= limit {
+		return 0, 0, 0, false
+	}
+	return uint8(zoom), uint32(column), uint32(row), true
+}
+
+func isASCIIUnsignedDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		if value[index] < '0' || value[index] > '9' {
 			return false
 		}
 	}
-	z, zError := strconv.ParseUint(zoom, 10, 8)
-	x, xError := strconv.ParseUint(horizontal, 10, 32)
-	y, yError := strconv.ParseUint(vertical, 10, 32)
-	if zError != nil || xError != nil || yError != nil || z > 30 {
-		return false
-	}
-	return x < uint64(1)<<z && y < uint64(1)<<z
+	return true
 }
