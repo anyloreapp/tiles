@@ -93,12 +93,3 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      - name: Trigger Portainer Stack Webhook (optional)
-        if: vars.ENABLE_AUTO_DEPLOY == 'true'
-        env:
-          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
-        run: |
-          if [ -n "${PORTAINER_WEBHOOK_URL}" ]; then
-            curl -fsSL -X POST "${PORTAINER_WEBHOOK_URL}"
-          fi
