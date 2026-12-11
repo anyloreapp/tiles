@@ -11,7 +11,7 @@ services:
       HTTP_ADDRESS: :8000
       TILE_BUCKET_URL: ${TILE_BUCKET_URL:?Set TILE_BUCKET_URL in .env}
       TILE_PREFIX: ${TILE_PREFIX:-}
-      TILE_PUBLIC_URL: ${TILE_PUBLIC_URL:-https://tiles.echoquest.io/tiles}
+      TILE_PUBLIC_URL: ${TILE_PUBLIC_URL:-https://tiles.anylore.app/tiles}
       TILE_ARCHIVES: ${TILE_ARCHIVES-siberia}
       TILE_ALIASES: ${TILE_ALIASES:-}
       TILE_ACTIVE_RELEASE_KEY: ${TILE_ACTIVE_RELEASE_KEY:-}
