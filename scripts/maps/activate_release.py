@@ -17,11 +17,9 @@ import subprocess
 import tempfile
 
 from map_build_common import aws_command, publication_lock, read_json, write_json
-from map_release import catalog_key, validate_catalog
+from map_release import RELEASE_IDENTIFIER, catalog_key, validate_catalog
 from publish_packages import check_remote, validate_bucket
 from release_delivery import atomic_copy, mirror_path, running_mirror, stage_mirror, verify_serving
-
-RELEASE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
 
 
 def unique_object(pairs):
@@ -51,6 +49,21 @@ def download_object(options, key, destination, byte_range=None, *, with_etag=Fal
     aws_command(options, arguments + [str(destination)], stdout=subprocess.DEVNULL).check_returncode()
 
 
+def verify_archives(options, catalog, temporary):
+    def check_package(information):
+        archive = information["archive"]
+        if not archive:
+            return
+        check_remote(options, archive)
+        header = temporary / (information["package"] + ".header")
+        download_object(options, archive["key"], header, "bytes=0-126")
+        data = header.read_bytes()
+        if len(data) != 127 or data[:8] != b"PMTiles\x03":
+            raise ValueError(f"Invalid PMTiles header: {archive['key']}")
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        list(workers.map(check_package, catalog["packages"].values()))
+
+
 def activate(options):
     validate_bucket(options)
     validate_active_key(options.active_key)
@@ -60,8 +73,6 @@ def activate(options):
     catalog = json.loads(contents, object_pairs_hook=unique_object)
     validate_catalog(catalog)
     identifier = catalog["release"]
-    if not RELEASE_ID.fullmatch(identifier):
-        raise ValueError("Invalid release identifier")
     checksum = hashlib.sha256(contents).hexdigest()
     key = catalog_key(identifier)
     check_remote(options, {"key": key, "sha256": checksum, "bytes": len(contents)})
@@ -78,18 +89,7 @@ def activate(options):
         download_object(options, key, downloaded)
         if downloaded.read_bytes() != contents:
             raise ValueError("Published catalog differs from the local catalog")
-        def check_package(information):
-            archive = information["archive"]
-            if not archive:
-                return
-            check_remote(options, archive)
-            header = temporary / (information["package"] + ".header")
-            download_object(options, archive["key"], header, "bytes=0-126")
-            data = header.read_bytes()
-            if len(data) != 127 or data[:8] != b"PMTiles\x03":
-                raise ValueError(f"Invalid PMTiles header: {archive['key']}")
-        with ThreadPoolExecutor(max_workers=3) as workers:
-            list(workers.map(check_package, catalog["packages"].values()))
+        verify_archives(options, catalog, temporary)
         pointer = {"release": identifier, "catalog_sha256": checksum}
         if options.action == "check":
             print(f"Published catalog and archive references checked: {identifier}")
@@ -99,7 +99,7 @@ def activate(options):
         mirror = getattr(options, "mirror", None)
         if mirror:
             stage_mirror(options, catalog, contents)
-        if previous != identifier and previous is not None and not RELEASE_ID.fullmatch(previous):
+        if previous != identifier and previous is not None and not RELEASE_IDENTIFIER.fullmatch(previous):
             raise ValueError("Invalid previous active release")
         path.write_text(json.dumps(pointer, indent=2) + "\n", encoding="utf-8")
         if previous != identifier:
@@ -148,16 +148,16 @@ def catalog_objects(catalog):
     for filename, info in catalog["inputs"]["files"].items():
         key = info["key"]
         parts = key.split("/")
-        if (len(parts) != 3 or parts[0] != "sources" or not RELEASE_ID.fullmatch(parts[1])
+        if (len(parts) != 3 or parts[0] != "sources" or not RELEASE_IDENTIFIER.fullmatch(parts[1])
                 or parts[2] != filename or filename in ("", ".", "..")):
             raise ValueError(f"Invalid source key: {key}")
         keys.add(key)
     return keys
 
 
-def prune(options):
+def prune(options, *, before_delete=None):
     retiring = options.retire
-    if not RELEASE_ID.fullmatch(retiring):
+    if not RELEASE_IDENTIFIER.fullmatch(retiring):
         raise ValueError("Invalid release to retire")
     if aws_json(options, "get-bucket-versioning").get("Status"):
         raise ValueError("Pruning requires an unversioned bucket; deleting keys would retain historical versions")
@@ -166,7 +166,7 @@ def prune(options):
         active_bytes = active_contents(options, path)
         pointer = json.loads(active_bytes, object_pairs_hook=unique_object) if active_bytes is not None else {}
         active = pointer.get("release")
-        if active_bytes is not None and (not isinstance(active, str) or not RELEASE_ID.fullmatch(active) or active == retiring):
+        if active_bytes is not None and (not isinstance(active, str) or not RELEASE_IDENTIFIER.fullmatch(active) or active == retiring):
             raise ValueError("Cannot retire the active release or use an invalid active pointer")
         if getattr(options, "accepted", None) and options.accepted != active:
             raise ValueError("Accepted release is no longer active")
@@ -181,7 +181,7 @@ def prune(options):
         for key in markers:
             download_object(options, key, path)
             marker = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
-            if not RELEASE_ID.fullmatch(marker["release"]) or key != f"builds/{marker['release']}.json":
+            if not RELEASE_IDENTIFIER.fullmatch(marker["release"]) or key != f"builds/{marker['release']}.json":
                 raise ValueError(f"Invalid build marker: {key}")
             if key != own_marker and marker["base_release"] == retiring:
                 raise ValueError(f"Unfinished build {marker['release']} needs base release {retiring}")
@@ -194,7 +194,7 @@ def prune(options):
             download_object(options, key, path)
             contents = path.read_bytes()
             catalog = json.loads(contents, object_pairs_hook=unique_object)
-            if not RELEASE_ID.fullmatch(catalog["release"]) or catalog_key(catalog["release"]) != key:
+            if not RELEASE_IDENTIFIER.fullmatch(catalog["release"]) or catalog_key(catalog["release"]) != key:
                 raise ValueError(f"Catalog identity differs from its key: {key}")
             if catalog["release"] == active and hashlib.sha256(contents).hexdigest() != pointer["catalog_sha256"]:
                 raise ValueError("Active catalog checksum differs; cleanup aborted")
@@ -222,6 +222,11 @@ def prune(options):
             for key in keys + metadata:
                 print(key)
             return
+        # До записи pending проверяем весь план, включая активный выпуск и защищённые ссылки.
+        if before_delete:
+            if active_contents(options, path) != active_bytes:
+                raise ValueError("Active release changed; cleanup interrupted")
+            before_delete()
         for batch in batches:
             if active_contents(options, path) != active_bytes:
                 raise ValueError("Active release changed; cleanup interrupted")
@@ -237,8 +242,6 @@ def finalize(options):
     contents = options.catalog.read_bytes()
     catalog = json.loads(contents, object_pairs_hook=unique_object)
     validate_catalog(catalog)
-    if not RELEASE_ID.fullmatch(catalog["release"]):
-        raise ValueError("Invalid accepted release identifier")
     with tempfile.TemporaryDirectory() as directory:
         pointer = active_contents(options, Path(directory) / "active.json")
     expected = {"release": catalog["release"], "catalog_sha256": hashlib.sha256(contents).hexdigest()}
@@ -252,6 +255,9 @@ def finalize(options):
     if options.mirror and read_json(options.mirror / options.active_key) != expected:
         raise ValueError("Serving mirror points at a different release")
     serving = verify_serving(options, catalog)
+    # После переключения архив мог исчезнуть вне контрольных точек, в том числе у старой ревизии.
+    with tempfile.TemporaryDirectory() as directory:
+        verify_archives(options, catalog, Path(directory))
     options.accepted = catalog["release"]
     options.retire = previous
     if options.retire:
@@ -260,7 +266,7 @@ def finalize(options):
         print("First activation; no previous release to retire")
     for key in sorted(keys_under(options, "cancelled/")):
         identifier = key.removeprefix("cancelled/").removesuffix(".json")
-        if not RELEASE_ID.fullmatch(identifier) or key != f"cancelled/{identifier}.json":
+        if not RELEASE_IDENTIFIER.fullmatch(identifier) or key != f"cancelled/{identifier}.json":
             raise ValueError(f"Invalid cancellation key: {key}")
         options.retire = identifier
         cleanup_cancelled(options)
@@ -284,28 +290,35 @@ def cleanup_cancelled(options):
                 f"packages/{options.retire}/", f"sources/{options.retire}/")):
             prune(options)
         if not options.dry_run:
-            write_json(path, {"release": options.retire, "state": "cleaned"})
-            aws_json(options, "put-object", "--key", key, "--body", str(path))
+            mark_cleaned(options, key, path)
 
 
 def cancel(options):
     identifier = options.retire
-    if not RELEASE_ID.fullmatch(identifier):
+    if not RELEASE_IDENTIFIER.fullmatch(identifier):
         raise ValueError("Invalid release to cancel")
-    if options.dry_run:
-        return prune(options)
     key = f"cancelled/{identifier}.json"
+    if key in keys_under(options, key):
+        return cleanup_cancelled(options)
+    marker = f"builds/{identifier}.json"
+    release = catalog_key(identifier)
+    if marker not in keys_under(options, marker) and release not in keys_under(options, release):
+        raise ValueError("No registered or published candidate to cancel")
     with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "object.json"
-        pointer = active_contents(options, path)
-        if pointer and json.loads(pointer)["release"] == identifier:
-            raise ValueError("Cannot cancel the active release")
-        if key not in keys_under(options, key):
-            if not (keys_under(options, f"builds/{identifier}.json") or keys_under(options, catalog_key(identifier))):
-                raise ValueError("No registered or published candidate to cancel")
+        path = Path(directory) / "cancelled.json"
+
+        def mark_pending():
             write_json(path, {"release": identifier, "state": "pending"})
             aws_json(options, "put-object", "--key", key, "--body", str(path), "--if-none-match", "*")
-    cleanup_cancelled(options)
+
+        prune(options, before_delete=mark_pending)
+        if not options.dry_run:
+            mark_cleaned(options, key, path)
+
+
+def mark_cleaned(options, key, path):
+    write_json(path, {"release": options.retire, "state": "cleaned"})
+    aws_json(options, "put-object", "--key", key, "--body", str(path))
 
 
 def main():

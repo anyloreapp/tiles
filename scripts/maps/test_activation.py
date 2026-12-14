@@ -1,4 +1,5 @@
 import argparse
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -48,6 +49,61 @@ class ActivationChecks(unittest.TestCase):
     def run_activation(self):
         with patch.object(activate_release, "check_remote"), patch.object(activate_release, "aws_command", side_effect=self.aws):
             return activate_release.activate(self.options)
+
+    def test_shared_catalog_contract_before_pointer_write(self):
+        contract = json.loads((Path(__file__).resolve().parents[2] / "testdata/catalog_contract.json").read_bytes())
+        self.options.action = "activate"
+        for example in contract["cases"]:
+            with self.subTest(name=example["name"]):
+                candidate = copy.deepcopy(contract["catalog"])
+                current = candidate
+                for field in example["path"][:-1]:
+                    current = current[field]
+                current[example["path"][-1]] = example["value"]
+                self.path.write_text(json.dumps(candidate))
+                self.remote = {"releases/old.json": self.path.read_bytes()}
+                self.writes.clear()
+                if example["accepted"]:
+                    self.run_activation()
+                    self.assertEqual(self.writes, ["active.json"])
+                else:
+                    with self.assertRaises(ValueError):
+                        self.run_activation()
+                    self.assertEqual(self.writes, [])
+
+    def test_legacy_rollback_after_switch_to_current_schema(self):
+        self.options.action = "activate"
+        self.catalog["schema"] = "echoquest-tile-packages-v1"
+        self.path.write_text(json.dumps(self.catalog))
+        self.remote["releases/old.json"] = self.path.read_bytes()
+        self.run_activation()
+        latest = catalog(["g5-24-9"])
+        latest["release"] = "new"
+        self.path.write_text(json.dumps(latest))
+        self.remote["releases/new.json"] = self.path.read_bytes()
+        self.run_activation()
+        self.assertEqual(self.metadata["active.json"]["previous-release"], "old")
+        self.path.write_bytes(self.remote["releases/old.json"])
+        self.run_activation()
+        self.assertEqual(json.loads(self.remote["active.json"])["release"], "old")
+
+    def test_finalize_stops_before_cleanup_when_inherited_archive_is_missing(self):
+        self.options.action = "activate"
+        package = self.catalog["packages"]["g5-24-9"]
+        package.update(revision="base", tile_count=1, archive={
+            "key": "packages/base/g5-24-9.pmtiles", "sha256": "a" * 64, "bytes": 200})
+        self.path.write_text(json.dumps(self.catalog))
+        self.remote["releases/old.json"] = self.path.read_bytes()
+        self.remote["active.json"] = b'{"release":"previous","catalog_sha256":"old"}'
+        self.remote[package["archive"]["key"]] = b"PMTiles\x03" + bytes(119)
+        self.run_activation()
+        with patch.object(activate_release, "aws_command", side_effect=self.aws), \
+             patch.object(activate_release, "verify_serving", return_value={"probes": []}), \
+             patch.object(activate_release, "check_remote", side_effect=ValueError("missing")) as verify, \
+             patch.object(activate_release, "prune") as prune, self.assertRaisesRegex(ValueError, "missing"):
+            activate_release.finalize(self.options)
+        verify.assert_called_once_with(self.options, package["archive"])
+        prune.assert_not_called()
 
     def test_check_does_not_change_any_object(self):
         self.run_activation()
@@ -130,8 +186,9 @@ class PruneChecks(unittest.TestCase):
             for package, revision in zip(("overview", "g5-24-9"), revisions):
                 prefix = f"packages/{revision}/{package}"
                 data["packages"][package].update(revision=revision, tile_count=1,
-                    archive={"key": prefix + ".pmtiles", "bytes": 1, "sha256": "a" * 64})
-                self.remote[prefix + ".pmtiles"] = self.remote[prefix + ".json"] = b"x"
+                    archive={"key": prefix + ".pmtiles", "bytes": 200, "sha256": "a" * 64})
+                self.remote[prefix + ".pmtiles"] = bytes(200)
+                self.remote[prefix + ".json"] = b"x"
             self.remote[f"sources/{release}/russia.poly"] = b"poly"
             self.remote[f"releases/{release}.json"] = json.dumps(data).encode()
         self.remote["active.json"] = json.dumps({"release": "current",
@@ -158,6 +215,56 @@ class PruneChecks(unittest.TestCase):
         with patch.object(activate_release, "aws_json", side_effect=self.aws), patch.object(activate_release,
                 "download_object", side_effect=lambda opts, key, path: path.write_bytes(self.remote[key])):
             activate_release.prune(self.options)
+
+    def test_prune_preserves_shared_legacy_packages_and_rejects_unknown_schema(self):
+        previous = json.loads(self.remote["releases/old.json"])
+        previous["schema"] = "unknown"
+        self.remote["releases/old.json"] = json.dumps(previous).encode()
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            self.prune()
+        self.assertEqual(self.deleted, [])
+        previous["schema"] = "echoquest-tile-packages-v1"
+        self.remote["releases/old.json"] = json.dumps(previous).encode()
+        self.prune()
+        self.assertIn("packages/old/g5-24-9.pmtiles", self.remote)
+        self.assertNotIn("releases/old.json", self.remote)
+
+    def cancel(self):
+        def command(options, operation, *arguments):
+            if operation == "put-object":
+                if arguments[1] not in self.remote:
+                    self.assertIn("--if-none-match", arguments)
+                self.remote[arguments[1]] = Path(arguments[3]).read_bytes()
+                return {}
+            return self.aws(options, operation, *arguments)
+        with patch.object(activate_release, "aws_json", side_effect=command), patch.object(
+                activate_release, "download_object", side_effect=lambda options, key, path: path.write_bytes(self.remote[key])):
+            activate_release.cancel(self.options)
+
+    def test_cancel_first_published_candidate_is_read_only(self):
+        del self.remote["active.json"]
+        before = self.remote.copy()
+        for dry_run in (True, False):
+            self.options.dry_run = dry_run
+            with self.assertRaisesRegex(ValueError, "Before first activation"):
+                self.cancel()
+            self.assertEqual(self.remote, before)
+            self.assertEqual(self.deleted, [])
+
+    def test_allowed_cancel_recovers_after_partial_delete(self):
+        self.options.dry_run = True
+        self.cancel()
+        self.assertNotIn("cancelled/old.json", self.remote)
+        self.options.dry_run = False
+        self.fail_batch = True
+        with self.assertRaisesRegex(ValueError, "could not delete"):
+            self.cancel()
+        self.assertEqual(json.loads(self.remote["cancelled/old.json"])["state"], "pending")
+        self.fail_batch = False
+        self.cancel()
+        self.assertEqual(json.loads(self.remote["cancelled/old.json"])["state"], "cleaned")
+        self.assertIn("packages/old/g5-24-9.pmtiles", self.remote)
+        self.assertNotIn("releases/old.json", self.remote)
 
     def test_keeps_shared_archives_receipts_current_sources_and_unfinished_build(self):
         self.prune()

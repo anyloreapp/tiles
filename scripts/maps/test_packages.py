@@ -22,11 +22,14 @@ import publish_packages
 from test_vm_build import building_tile
 
 
-def write_archive(path, tiles):
+def write_archive(path, tiles, package_bounds=None):
     header = {"tile_type": TileType.MVT, "tile_compression": Compression.GZIP,
               "min_lon_e7": -1800000000, "min_lat_e7": -850000000,
               "max_lon_e7": 1800000000, "max_lat_e7": 850000000,
               "center_zoom": min(coordinate[0] for coordinate in tiles), "center_lon_e7": 0, "center_lat_e7": 0}
+    if package_bounds:
+        for field, value in zip(("min_lon_e7", "min_lat_e7", "max_lon_e7", "max_lat_e7"), package_bounds):
+            header[field] = round(value * 10_000_000)
     with path.open("wb") as output:
         writer = Writer(output)
         for coordinate, data in sorted(tiles.items(), key=lambda item: zxy_to_tileid(*item[0])):
@@ -36,24 +39,35 @@ def write_archive(path, tiles):
 
 def receipt(package, coverage, revision="old", seam="a"):
     if package == "overview":
-        package_bounds, minimum, maximum = [-180, -85, 180, 85], 0, 7
+        package_bounds, minimum, maximum = map_release.OVERVIEW_BOUNDS, 0, 7
     else:
         package_bounds = map_grid.bounds(map_grid.tile_rectangle(package, 5), 5)
         minimum, maximum = 8, 14
-    return {"package": package, "revision": revision, "compatibility": "same-profile",
+    return {"package": package, "revision": revision, "compatibility": "a" * 64,
             "bounds": package_bounds, "minzoom": minimum, "maxzoom": maximum, "tile_count": 0,
-            "archive": None, "snapshot_date": revision,
-            "seams": {neighbor: {"sha256": seam * 64, "tiles": 10} for neighbor in (
+            "archive": None, "snapshot_date": "2026-12-01", "layers": ["building"],
+            "seams": {neighbor: {"sha256": seam * 64, "tiles": map_release.seam_tile_count(*sorted((package, neighbor)))} for neighbor in (
                 map_grid.neighbors(package) if package != "overview" else []) if neighbor in coverage}}
 
 
 def catalog(coverage):
     return {"schema": map_release.CATALOG_SCHEMA, "layout": map_grid.LAYOUT,
-            "release": "old", "compatibility": "same-profile", "status": "validated-candidate",
+            "release": "old", "engine": "b" * 64, "compatibility": "a" * 64, "status": "validated-candidate",
             "coverage": coverage, "packages": {package: receipt(package, coverage) for package in ["overview", *coverage]}}
 
 
 class EngineFingerprintChecks(unittest.TestCase):
+    def test_prepare_pins_canonical_calendar_date_before_download(self):
+        options = argparse.Namespace(date="20261201", base=None)
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                map_sources, "require_space", side_effect=ValueError("stop before download")):
+            workspace = Path(directory)
+            for value in ("20261201", "2026-12-01"):
+                options.date = value
+                with self.assertRaisesRegex(ValueError, "stop before download"):
+                    map_sources.prepare(workspace, options)
+                self.assertEqual(common.read_json(workspace / "plan.json")["snapshot_date"], "2026-12-01")
+
     def test_load_plan_requires_exact_engine_fingerprint(self):
         installed = map_sources.engine_fingerprint()
         with tempfile.TemporaryDirectory() as tmp:
@@ -138,7 +152,7 @@ class ArchiveChecks(unittest.TestCase):
     def test_all_resumes_ready_cells_and_cuts_distant_owners_from_one_reference(self):
         ready = ["overview", "g5-19-9", "g5-19-10", "g5-24-9"]
         missing = ["g5-0-9", "g5-31-9"]
-        plan = {"coverage": ready[1:] + missing, "release": "old", "snapshot_date": "old", "compatibility": "same-profile"}
+        plan = {"coverage": ready[1:] + missing, "release": "old", "snapshot_date": "old", "compatibility": "a" * 64}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for package in ready:
@@ -284,7 +298,7 @@ class ReleaseChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
             coverage = ["g5-24-9", "g5-25-9"]
-            plan = {"release": "new", "base_sha256": "locked", "compatibility": "same-profile", "coverage": coverage, "engine": "test"}
+            plan = {"release": "new", "base_sha256": "locked", "compatibility": "a" * 64, "coverage": coverage, "engine": "b" * 64}
             common.write_json(workspace / "base.json", catalog(coverage))
             common.write_json(workspace / "inputs.json", {"files": {}})
             (workspace / "results/pilot").mkdir(parents=True)
@@ -313,9 +327,9 @@ class ReleaseChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
             coverage = ["g5-24-9", "g5-25-9", "g5-26-9"]
-            plan = {"coverage": coverage, "compatibility": "same-profile", "source_name": "new.osm.pbf"}
+            plan = {"coverage": coverage, "compatibility": "a" * 64, "source_name": "new.osm.pbf"}
             (workspace / "results/pilot").mkdir(parents=True)
-            common.write_json(workspace / "results/pilot/passed.json", {"compatibility": "same-profile", "source_sha256": "source"})
+            common.write_json(workspace / "results/pilot/passed.json", {"compatibility": "a" * 64, "source_sha256": "source"})
             candidates, rebuilt, calls = catalog(coverage)["packages"], set(), []
 
             def fake_build(workspace, plan, image, package, rendered, attempts, **options):
@@ -349,7 +363,7 @@ class PublicationChecks(unittest.TestCase):
             coverage = ["g5-24-9", "g5-25-9"]
             base = catalog(coverage)
             old_key = f"packages/old/{coverage[1]}.pmtiles"
-            base["packages"][coverage[1]].update(tile_count=1, archive={"key": old_key, "sha256": "a" * 64, "bytes": 3})
+            base["packages"][coverage[1]].update(tile_count=1, archive={"key": old_key, "sha256": "a" * 64, "bytes": 300})
             common.write_json(workspace / "base.json", base)
             common.write_json(workspace / "inputs.json", {"files": {}})
             (workspace / "results/pilot").mkdir(parents=True)
@@ -363,7 +377,7 @@ class PublicationChecks(unittest.TestCase):
                 information.update(tile_count=1, archive={"key": f"packages/new/{package}.pmtiles",
                     "sha256": common.digest_file(archive), "bytes": archive.stat().st_size})
                 common.write_json(destination / "package.json", information)
-            remote_objects, writes = {old_key: (b"old", "a" * 64)}, []
+            remote_objects, writes = {old_key: (b"old" * 100, "a" * 64)}, []
 
             def fake_aws(options, arguments, **keywords):
                 if arguments[:2] == ["s3", "cp"]:
@@ -391,7 +405,7 @@ class PublicationChecks(unittest.TestCase):
                     return subprocess.CompletedProcess(arguments, 0)
                 self.fail(f"Unexpected AWS command: {arguments}")
 
-            plan = {"coverage": coverage, "release": "new", "engine": "test", "compatibility": "same-profile", "base_sha256": "locked"}
+            plan = {"coverage": coverage, "release": "new", "engine": "b" * 64, "compatibility": "a" * 64, "base_sha256": "locked"}
             options = argparse.Namespace(bucket="test-bucket", endpoint="https://storage.example", include_sources=False)
             with patch.object(publish_packages, "load_plan", return_value=plan), \
                  patch.object(common, "aws_command", side_effect=fake_aws), \

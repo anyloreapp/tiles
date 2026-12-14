@@ -269,7 +269,7 @@ func (server *releaseTileServer) serveTileWithDefinition(writer http.ResponseWri
 	}
 	path := formatTileStoragePath(strings.TrimSuffix(definition.Archive.Key, ".pmtiles"), zoom, column, row)
 	status, headers, payload := server.tiles.Get(request.Context(), path)
-	if request.Context().Err() != nil {
+	if request.Context().Err() != nil || status == http.StatusServiceUnavailable {
 		writer.Header().Set("Cache-Control", "no-store")
 		http.Error(writer, "tile request cancelled", http.StatusServiceUnavailable)
 		return http.StatusServiceUnavailable
@@ -317,6 +317,9 @@ func (server *releaseTileServer) readRawTile(requestContext context.Context, reg
 	status, _, payload := server.tiles.Get(requestContext, path)
 	if operationError := requestContext.Err(); operationError != nil {
 		return nil, false, operationError
+	}
+	if status == http.StatusServiceUnavailable {
+		return nil, false, errDirectoryBusy
 	}
 	if status == http.StatusNoContent {
 		return nil, true, nil

@@ -1,7 +1,9 @@
 # Контракт каталога пакетной карты v1
 
-`schema = anylore-tile-packages-v1`. Каталог одного выпуска неизменяемый:
-`releases/<release>.json`. `packages` — объект с ключом `overview`
+`schema = anylore-tile-packages-v1`. Новые каталоги используют эту схему. Для просмотра,
+отката и очистки прежних выпусков поддерживается также `echoquest-tile-packages-v1`
+с теми же проверками. Дата `snapshot_date` записывается в формате `YYYY-MM-DD`.
+Каталог `releases/<release>.json` неизменяем. `packages` — объект с ключом `overview`
 и идентификаторами ячеек `g5-<column>-<row>`. `coverage` перечисляет полный
 набор ячеек текущего покрытия. `layout`: grid_zoom=5, detail_minzoom=8,
 maxzoom=14, guard_tiles=2. `map_grid.owner` — исполняемая эталонная функция.

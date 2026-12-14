@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"log"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -224,11 +222,7 @@ func TestPackageServiceRealArchivesAndPartialUpdate(t *testing.T) {
 	if err := manager.refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	backend, err := pmtiles.NewServer("file://"+directory, "", log.New(io.Discard, "", 0), 8, "https://example.test/tiles")
-	if err != nil {
-		t.Fatal(err)
-	}
-	backend.Start()
+	backend := testArchiveServer(t, pmtiles.NewFileBucket(directory), defaultRequestTimeout)
 	service := &packageService{releases: manager, tiles: backend, publicURL: "https://example.test/tiles"}
 	handler := newApplicationHandler(backend, nil, map[string]string{"siberia": "world"}, regionCatalog{}, service, time.Second, 4)
 	path := fmt.Sprintf("/tiles/world/release-a/14/%d/%d.mvt", leftTile.X, leftTile.Y)
@@ -440,6 +434,93 @@ func TestPackageConfiguration(t *testing.T) {
 			t.Setenv(key, value)
 			if _, err := loadConfiguration(); err == nil {
 				t.Fatal("invalid configuration accepted")
+			}
+		})
+	}
+}
+
+func TestActivationRechecksSharedArchive(testCase *testing.T) {
+	directory := testCase.TempDir()
+	first := testPackageCatalog("release-a", "g5-16-15")
+	tile := maptile.At(orb.Point{1, 1}, 14)
+	writeTestPackage(testCase, directory, first, "g5-16-15", "release-a", tile, testPackagePayload(testCase, tile, orb.Point{1, 1}, "shared"))
+	writeTestCatalog(testCase, directory, first, true)
+	storage, operationError := openReleaseStorage(testCase.Context(), "file://"+directory)
+	if operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	defer storage.bucket.Close()
+	manager := newReleaseManager(storage, "active.json")
+	defer manager.close()
+	if operationError := manager.refresh(testCase.Context()); operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	second := testPackageCatalog("release-b", "g5-16-15")
+	second.Packages["g5-16-15"] = first.Packages["g5-16-15"]
+	writeTestCatalog(testCase, directory, second, true)
+	path := filepath.Join(directory, first.Packages["g5-16-15"].Archive.Key)
+	if operationError := os.Rename(path, path+".offline"); operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	expectRejection := func() {
+		testCase.Helper()
+		if operationError := manager.refresh(testCase.Context()); operationError == nil || manager.current().catalog.Release != "release-a" {
+			testCase.Fatal("activated unavailable release")
+		}
+	}
+	expectRejection()
+	if operationError := os.Rename(path+".offline", path); operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	if _, operationError := manager.get(testCase.Context(), "release-b", ""); operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	if operationError := os.Rename(path, path+".offline"); operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	expectRejection()
+	if operationError := os.Rename(path+".offline", path); operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	if operationError := manager.refresh(testCase.Context()); operationError != nil || manager.current().catalog.Release != "release-b" {
+		testCase.Fatalf("recovery: %v", operationError)
+	}
+}
+
+func TestSharedCatalogContract(testCase *testing.T) {
+	payload, operationError := os.ReadFile("testdata/catalog_contract.json")
+	if operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	var contract struct {
+		Catalog json.RawMessage
+		Cases   []struct {
+			Name     string
+			Path     []string
+			Value    any
+			Accepted bool
+		}
+	}
+	if operationError := json.Unmarshal(payload, &contract); operationError != nil {
+		testCase.Fatal(operationError)
+	}
+	for _, example := range contract.Cases {
+		testCase.Run(example.Name, func(testCase *testing.T) {
+			var catalog map[string]any
+			if operationError := json.Unmarshal(contract.Catalog, &catalog); operationError != nil {
+				testCase.Fatal(operationError)
+			}
+			current := catalog
+			for _, field := range example.Path[:len(example.Path)-1] {
+				current = current[field].(map[string]any)
+			}
+			current[example.Path[len(example.Path)-1]] = example.Value
+			candidate, operationError := json.Marshal(catalog)
+			if operationError != nil {
+				testCase.Fatal(operationError)
+			}
+			if _, operationError := decodePackageCatalog(candidate, "old"); (operationError == nil) != example.Accepted {
+				testCase.Fatalf("accepted=%t, error=%v", example.Accepted, operationError)
 			}
 		})
 	}

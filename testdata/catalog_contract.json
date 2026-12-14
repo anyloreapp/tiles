@@ -1,0 +1,195 @@
+{
+  "catalog": {
+    "schema": "anylore-tile-packages-v1",
+    "layout": {
+      "grid_zoom": 5,
+      "detail_minzoom": 8,
+      "maxzoom": 14,
+      "guard_tiles": 2
+    },
+    "release": "old",
+    "engine": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "compatibility": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "status": "validated-candidate",
+    "coverage": [
+      "g5-24-9",
+      "g5-25-9"
+    ],
+    "packages": {
+      "overview": {
+        "package": "overview",
+        "revision": "old",
+        "compatibility": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bounds": [
+          -180,
+          -85.0511287,
+          180,
+          85.0511287
+        ],
+        "minzoom": 0,
+        "maxzoom": 7,
+        "tile_count": 0,
+        "archive": null,
+        "snapshot_date": "2026-12-01",
+        "layers": [
+          "building"
+        ],
+        "seams": {}
+      },
+      "g5-24-9": {
+        "package": "g5-24-9",
+        "revision": "old",
+        "compatibility": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bounds": [
+          90.0,
+          55.77657301866769,
+          101.25,
+          61.60639637138628
+        ],
+        "minzoom": 8,
+        "maxzoom": 14,
+        "tile_count": 0,
+        "archive": null,
+        "snapshot_date": "2026-12-01",
+        "layers": [
+          "building"
+        ],
+        "seams": {
+          "g5-25-9": {
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "tiles": 4176
+          }
+        }
+      },
+      "g5-25-9": {
+        "package": "g5-25-9",
+        "revision": "old",
+        "compatibility": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bounds": [
+          101.25,
+          55.77657301866769,
+          112.5,
+          61.60639637138628
+        ],
+        "minzoom": 8,
+        "maxzoom": 14,
+        "tile_count": 0,
+        "archive": null,
+        "snapshot_date": "2026-12-01",
+        "layers": [
+          "building"
+        ],
+        "seams": {
+          "g5-24-9": {
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "tiles": 4176
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "current",
+      "path": [
+        "schema"
+      ],
+      "value": "anylore-tile-packages-v1",
+      "accepted": true
+    },
+    {
+      "name": "legacy",
+      "path": [
+        "schema"
+      ],
+      "value": "echoquest-tile-packages-v1",
+      "accepted": true
+    },
+    {
+      "name": "unknown",
+      "path": [
+        "schema"
+      ],
+      "value": "future",
+      "accepted": false
+    },
+    {
+      "name": "fingerprint",
+      "path": [
+        "engine"
+      ],
+      "value": "bad",
+      "accepted": false
+    },
+    {
+      "name": "overview",
+      "path": [
+        "packages",
+        "overview",
+        "bounds"
+      ],
+      "value": [
+        -180,
+        -85,
+        180,
+        85
+      ],
+      "accepted": false
+    },
+    {
+      "name": "layers",
+      "path": [
+        "packages",
+        "g5-24-9",
+        "layers"
+      ],
+      "value": [
+        "poi",
+        "poi"
+      ],
+      "accepted": false
+    },
+    {
+      "name": "compact date",
+      "path": [
+        "packages",
+        "g5-24-9",
+        "snapshot_date"
+      ],
+      "value": "20261201",
+      "accepted": false
+    },
+    {
+      "name": "invalid date",
+      "path": [
+        "packages",
+        "g5-24-9",
+        "snapshot_date"
+      ],
+      "value": "2026-02-29",
+      "accepted": false
+    },
+    {
+      "name": "leap date",
+      "path": [
+        "packages",
+        "g5-24-9",
+        "snapshot_date"
+      ],
+      "value": "2024-02-29",
+      "accepted": true
+    },
+    {
+      "name": "seam count",
+      "path": [
+        "packages",
+        "g5-24-9",
+        "seams",
+        "g5-25-9",
+        "tiles"
+      ],
+      "value": 1,
+      "accepted": false
+    }
+  ]
+}

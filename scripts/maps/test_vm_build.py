@@ -26,10 +26,10 @@ def message_field(number, value):
 def building_tile(source_key=b"osm:way:123", attach_tags=True):
     keys = [b"source_key", b"building"]
     values = [source_key, b"yes"]
-    feature = message_field(4, b"\x09\x00\x00")
+    feature = bytes([24, 1]) + message_field(4, b"\x09\x00\x00")
     if attach_tags:
         feature += message_field(2, bytes([0, 0, 1, 1]))
-    layer = message_field(1, b"building") + message_field(2, feature)
+    layer = bytes([120, 2]) + message_field(1, b"building") + message_field(2, feature)
     for key in keys:
         layer += message_field(3, key)
     for value in values:

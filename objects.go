@@ -91,6 +91,7 @@ func planRegionTiles(catalog regionCatalog, latitude, longitude, radius float64,
 }
 
 func serveNearbyWithPlanner(writer http.ResponseWriter, request *http.Request, tileServer tileHandler, catalog regionCatalog, planner nearbyPlanner) {
+	writer.Header().Set("Cache-Control", "no-store")
 	query, parseError := url.ParseQuery(request.URL.RawQuery)
 	if parseError != nil {
 		if len(catalog.Regions) == 0 {
@@ -146,7 +147,7 @@ func serveNearbyWithParsedQuery(writer http.ResponseWriter, request *http.Reques
 			}
 			payload, missing, tileError := tileServer.readRawTile(request.Context(), entry.Name, tile)
 			if tileError != nil {
-				if request.Context().Err() != nil || errors.Is(tileError, context.Canceled) || errors.Is(tileError, context.DeadlineExceeded) {
+				if request.Context().Err() != nil || errors.Is(tileError, errDirectoryBusy) || errors.Is(tileError, context.Canceled) || errors.Is(tileError, context.DeadlineExceeded) {
 					http.Error(writer, "tile request cancelled", http.StatusServiceUnavailable)
 					return
 				}
@@ -411,6 +412,9 @@ func readTileWithContext(requestContext context.Context, server tileHandler, nam
 		status, _, payload := getter.Get(requestContext, path)
 		if operationError := requestContext.Err(); operationError != nil {
 			return nil, false, operationError
+		}
+		if status == http.StatusServiceUnavailable {
+			return nil, false, errDirectoryBusy
 		}
 		if status == http.StatusNoContent {
 			return nil, true, nil

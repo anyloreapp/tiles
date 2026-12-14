@@ -105,6 +105,11 @@ func (manager *releaseManager) cachedReleaseLocked(identifier, expected string) 
 	if expected != "" && release.sha256 != expected {
 		return nil, errors.New("immutable catalog digest changed")
 	}
+	// При активации заново проверяем даже ранее открытый выпуск. Его архивы
+	// могли стать недоступны после предварительного просмотра или отката.
+	if expected != "" {
+		return nil, nil
+	}
 	manager.touchOrderLocked(identifier)
 	return release, nil
 }
@@ -233,7 +238,7 @@ func (manager *releaseManager) load(loadContext context.Context, identifier, exp
 		sha256:  actual,
 		headers: make(map[string]pmtiles.HeaderV3, len(catalog.Packages)),
 	}
-	previous := manager.cachedSnapshots()
+
 	group, checkingContext := errgroup.WithContext(loadContext)
 	group.SetLimit(archiveVerifyConcurrency)
 	var headerMutex sync.Mutex
@@ -245,21 +250,7 @@ func (manager *releaseManager) load(loadContext context.Context, identifier, exp
 			if contextError := checkingContext.Err(); contextError != nil {
 				return contextError
 			}
-			var header pmtiles.HeaderV3
-			found := false
-			for _, cached := range previous {
-				old, exists := cached.catalog.Packages[definition.Package]
-				if exists && old.Archive != nil && *old.Archive == *definition.Archive {
-					header, found = cached.headers[definition.Archive.Key]
-					if found {
-						break
-					}
-				}
-			}
-			var verifyError error
-			if !found {
-				header, verifyError = manager.storage.Verify(checkingContext, definition)
-			}
+			header, verifyError := manager.storage.Verify(checkingContext, definition)
 			if verifyError == nil {
 				verifyError = validatePackageHeader(header, definition)
 			}
@@ -279,22 +270,6 @@ func (manager *releaseManager) load(loadContext context.Context, identifier, exp
 		return nil, operationError
 	}
 	return release, nil
-}
-
-func (manager *releaseManager) cachedSnapshots() []*packageRelease {
-	current := manager.current()
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	result := make([]*packageRelease, 0, len(manager.cached)+1)
-	if current != nil {
-		result = append(result, current)
-	}
-	for _, release := range manager.cached {
-		if release != current {
-			result = append(result, release)
-		}
-	}
-	return result
 }
 
 func (manager *releaseManager) refresh(requestContext context.Context) error {

@@ -16,6 +16,7 @@ from pmtiles.tile import (Compression, TileType, deserialize_directory, deserial
 from pmtiles.writer import Writer
 
 from map_grid import bounds, neighbors, owner, parse_identifier, seam_tiles, tile_rectangle
+from map_release import OVERVIEW_BOUNDS
 from validate_archive import fields, inspect_mvt, read_varint
 
 
@@ -158,7 +159,7 @@ def cut_package(rendered_paths, destination, package, packages, layout, *, conti
             raise ValueError("Expected MVT PMTiles with gzip or no tile compression")
         minimum = 0 if package == "overview" else layout["detail_minzoom"]
         maximum = layout["detail_minzoom"] - 1 if package == "overview" else layout["maxzoom"]
-        owned_bounds = [-180, -85.0511287, 180, 85.0511287] if package == "overview" else bounds(
+        owned_bounds = OVERVIEW_BOUNDS if package == "overview" else bounds(
             tile_rectangle(package, layout["grid_zoom"]), layout["grid_zoom"])
         for key, value in zip(("min_lon_e7", "min_lat_e7", "max_lon_e7", "max_lat_e7"), owned_bounds):
             header[key] = round(value * 1e7)

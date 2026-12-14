@@ -68,7 +68,7 @@ def prepare(workspace, options):
             raise ValueError("Base was built with another builder/profile; a partial update must use the original bundle")
     if (workspace / "plan.json").exists():
         plan = load_plan(workspace)
-        if plan["snapshot_date"] != options.date:
+        if datetime.date.fromisoformat(plan["snapshot_date"]) != snapshot_date:
             raise ValueError("Workspace is pinned to another date; use a new workspace")
         if base and (not (workspace / "base.json").exists() or read_json(workspace / "base.json") != base):
             raise ValueError("Workspace is pinned to another base release")
@@ -77,7 +77,7 @@ def prepare(workspace, options):
         if base:
             write_json(workspace / "base.json", base)
         plan = {"schema": CATALOG_SCHEMA, "layout": LAYOUT, "engine": base["engine"] if base else engine_fingerprint(),
-                "snapshot_date": options.date, "source_name": f"russia-{snapshot_date:%y%m%d}.osm.pbf",
+                "snapshot_date": snapshot_date.isoformat(), "source_name": f"russia-{snapshot_date:%y%m%d}.osm.pbf",
                 "release": f"osm-{snapshot_date:%Y%m%d}-{uuid.uuid4().hex[:12]}",
                 "base_sha256": digest_file(workspace / "base.json") if base else None}
         write_json(workspace / "plan.json", plan)
@@ -118,7 +118,7 @@ def prepare(workspace, options):
                                   "auxiliary": {name: locked["files"][name]["sha256"] for name in AUXILIARY_URLS}})
     if base and (base["compatibility"] != compatibility or base["coverage"] != coverage):
         raise ValueError("Base profile, auxiliary data or coverage differs; partial mixing is forbidden")
-    plan.update(coverage=coverage, compatibility=compatibility)
+    plan.update(coverage=coverage, compatibility=compatibility, snapshot_date=snapshot_date.isoformat())
     write_json(workspace / "plan.json", plan)
     prepare_builder(workspace)
     print(f"Prepared {len(coverage)} independent packages + overview. Next: pilot, then build --all.")

@@ -2,8 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,11 +22,7 @@ func TestLocalPMTilesIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := pmtiles.NewServer("file://"+directory, "", log.New(io.Discard, "", 0), 64, "https://tiles.example.com/tiles")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.Start()
+	server := testArchiveServer(t, pmtiles.NewFileBucket(directory), defaultRequestTimeout)
 	handler := newHandler(server, []string{"siberia"}, map[string]string{"alias": "siberia"}, catalog)
 	for _, path := range []string{"/tiles/siberia", "/tiles/alias", "/tiles/siberia/14/12419/5100.mvt", nearbyTestURL, nearbyTestURL + "&layers=building"} {
 		t.Run(path, func(t *testing.T) {

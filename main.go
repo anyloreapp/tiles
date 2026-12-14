@@ -78,17 +78,15 @@ func runServer(shutdownContext context.Context, logger *log.Logger) error {
 		}
 	}
 
-	tileServer, operationError := pmtiles.NewServer(
-		serviceConfiguration.bucketURL,
-		serviceConfiguration.prefix,
-		logger,
-		serviceConfiguration.cacheSizeMB,
-		serviceConfiguration.publicURL,
-	)
+	bucket, operationError := pmtiles.OpenBucket(shutdownContext, serviceConfiguration.bucketURL, serviceConfiguration.prefix)
 	if operationError != nil {
 		return operationError
 	}
-	tileServer.Start()
+	defer bucket.Close()
+	// Чтения активных запросов продолжаются до завершения плавной остановки HTTP.
+	readingContext, stopReading := context.WithCancel(context.WithoutCancel(shutdownContext))
+	defer stopReading()
+	tileServer := newArchiveServer(readingContext, bucket, serviceConfiguration)
 
 	var packages *packageService
 	if serviceConfiguration.activeReleaseKey != "" {
