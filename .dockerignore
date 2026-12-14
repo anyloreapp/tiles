@@ -1,4 +1,5 @@
 .env
 data/
 .local-map-data/
+.ci-prebuilt/
 .git/

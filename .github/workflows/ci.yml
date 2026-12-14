@@ -120,15 +120,63 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=sha,prefix=sha-
+            type=semver,pattern=v{{version}}
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push distroless runtime image
+      - name: Build and verify candidate runtime image and Docker -healthcheck
         uses: docker/build-push-action@v6
         with:
           context: .
           target: runtime
-          contexts: |
+          build-contexts: |
+            builder=.ci-prebuilt
+          load: true
+          tags: anyloreapp/tiles:candidate
+
+      - name: Smoke-test candidate image Docker healthcheck and catalog endpoint
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tiles-ci-data
+          container_id="$(
+            docker run -d --rm \
+              -p 127.0.0.1:18080:8000 \
+              -e HTTP_ADDRESS=:8000 \
+              -e TILE_BUCKET_URL=file:///data \
+              -e TILE_PUBLIC_URL=https://tiles.anylore.app/tiles \
+              -e TILE_ARCHIVES=siberia \
+              -e TILE_ACTIVE_RELEASE_KEY= \
+              -e TILE_REGIONS_FILE=/regions.json \
+              -v /tmp/tiles-ci-data:/data:ro \
+              -v "$PWD/regions.json:/regions.json:ro" \
+              anyloreapp/tiles:candidate
+          )"
+          trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true; rm -rf /tmp/tiles-ci-data' EXIT
+
+          for _ in $(seq 1 30); do
+            health_state="$(docker inspect --format '{{.State.Health.Status}}' "$container_id")"
+            if [ "$health_state" = "healthy" ]; then
+              break
+            fi
+            if [ "$health_state" = "unhealthy" ]; then
+              docker logs "$container_id" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          [ "$(docker inspect --format '{{.State.Health.Status}}' "$container_id")" = "healthy" ]
+          docker exec "$container_id" /tiles -healthcheck
+          [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/healthz)" = "204" ]
+          [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/tiles/catalog)" = "200" ]
+
+      - name: Build and push distroless runtime image
+        id: build_and_push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          build-contexts: |
             builder=.ci-prebuilt
           push: true
           tags: ${{ steps.metadata.outputs.tags }}
@@ -138,11 +186,17 @@ jobs:
         if: github.ref == 'refs/heads/main'
         env:
           DEPLOY_DISPATCH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
+          REQUIRE_DEPLOY_DISPATCH: ${{ vars.REQUIRE_DEPLOY_DISPATCH }}
           PUBLISHED_TAGS: ${{ steps.metadata.outputs.tags }}
+          IMAGE_DIGEST: ${{ steps.build_and_push.outputs.digest }}
         run: |
           set -euo pipefail
           if [ -z "$DEPLOY_DISPATCH_TOKEN" ]; then
-            echo "::notice::DEPLOY_DISPATCH_TOKEN is not configured yet; skipping automatic GitOps dispatch to anyloreapp/deploy."
+            if [ "$REQUIRE_DEPLOY_DISPATCH" = "true" ]; then
+              echo "::error::DEPLOY_DISPATCH_TOKEN is missing while REQUIRE_DEPLOY_DISPATCH=true."
+              exit 1
+            fi
+            echo "::warning::DEPLOY_DISPATCH_TOKEN is not configured; automatic GitOps dispatch to anyloreapp/deploy was skipped!"
             exit 0
           fi
           sha_tag="$(printf '%s\n' "$PUBLISHED_TAGS" | sed -n 's|^.*:\(sha-[0-9a-f]\+\)$|\1|p' | head -n 1)"
@@ -150,7 +204,8 @@ jobs:
             echo "::error::Could not extract sha-* tag from published Docker tags."
             exit 1
           fi
+          commit_epoch="$(git show -s --format=%ct "$GITHUB_SHA")"
           curl -fsS -X POST "https://api.github.com/repos/anyloreapp/deploy/dispatches" \
             -H "Authorization: Bearer $DEPLOY_DISPATCH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            -d "{\"event_type\":\"service-image-published\",\"client_payload\":{\"service\":\"tiles\",\"image_tag\":\"$sha_tag\",\"commit_sha\":\"$GITHUB_SHA\"}}"
+            -d "{\"event_type\":\"service-image-published\",\"client_payload\":{\"service\":\"tiles\",\"image_tag\":\"$sha_tag\",\"image_digest\":\"$IMAGE_DIGEST\",\"commit_sha\":\"$GITHUB_SHA\",\"commit_epoch\":\"$commit_epoch\"}}"
