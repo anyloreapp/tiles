@@ -52,6 +52,13 @@ func main() {
 	shutdownContext, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
+	if isHealthcheckInvocation(os.Args[1:]) {
+		if checkError := runHealthcheck(shutdownContext, os.Getenv("HTTP_ADDRESS")); checkError != nil {
+			logger.Fatal(checkError)
+		}
+		return
+	}
+
 	if operationError := runServer(shutdownContext, logger); operationError != nil {
 		logger.Fatal(operationError)
 	}
