@@ -48,6 +48,7 @@ Compose даёт 15 секунд до принудительного завер�
    TILE_PREFIX=
    TILE_ARCHIVES=siberia
    TILE_PUBLIC_URL=http://127.0.0.1:8084/tiles
+   TILE_BIND_ADDRESS=127.0.0.1
    TILE_HOST_PORT=8084
    ```
 
@@ -86,7 +87,7 @@ TileJSON и плитки. Файлы `data` и `regions.json` подключен
 | `TILE_PUBLIC_URL` | Абсолютный HTTP(S) URL с окончанием `/tiles`, без query и fragment. Попадает в TileJSON. Обязателен при запуске Go напрямую; Compose задаёт локальный адрес по умолчанию. |
 | `TILE_REGIONS_FILE` | Путь к манифесту поиска в режиме именованных архивов; Compose задаёт `/regions.json`. В пакетном режиме не используется. |
 | `HTTP_ADDRESS` | Адрес HTTP-процесса; по умолчанию `:8000`, также задан в Compose. |
-| `TILE_BIND_ADDRESS`, `TILE_HOST_PORT` | Только настройки Compose: по умолчанию публикуют контейнер на `127.0.0.1:8084`. |
+| `TILE_BIND_ADDRESS`, `TILE_HOST_PORT` | В `compose.yml` по умолчанию используется `0.0.0.0:8080`. В примере выше переопределён порт. Для доступа только с хоста укажите `TILE_BIND_ADDRESS=127.0.0.1`. |
 | `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Настройки доступа к S3; для локального файла ключи не нужны. |
 
 URL должен быть доступен тому клиенту, который получает TileJSON.
